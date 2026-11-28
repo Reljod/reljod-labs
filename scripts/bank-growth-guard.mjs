@@ -13,8 +13,10 @@
  *   files.json: [{ "filename": "...", "status": "added|modified|removed|renamed", "previous_filename"?: "...", "patch"?: "..." }]
  *
  * With --content (CI and the merge routine) it also checks each file's
- * patch: no SQL naming a schema other than `bank`, no removed Owner
- * predicate, nothing that reads the environment (`contentFindings`).
+ * patch: no SQL or typed query naming a schema other than `bank`, no other
+ * way to the database than the bank's client, no SQL built from strings, no
+ * removed Owner predicate, nothing that reads the environment
+ * (`contentFindings`).
  *
  * Keep ALLOWED_* identical to src/features/bank/domain/growth.ts
  * (growth.test.ts fails if they differ). This file is deliberately outside
@@ -154,6 +156,35 @@ const FOREIGN_SCHEMA_IN_CODE = new RegExp(
     `|(?<![a-z0-9_.$])"?(${UNAMBIGUOUS})"?\\s*\\.\\s*[a-z_"*]`,
   "gi",
 );
+/**
+ * In code, the typed client (Kysely) names a table as a string:
+ * `.selectFrom("access.owned_tables")`, `.innerJoin("harness.sessions as s", …)`,
+ * `sql.table("public.x")`, `eb.ref("auth.users.id")`. A string that opens with
+ * a schema that is never the bank's, as the first argument of a builder
+ * method, counts wherever it is (the bank's own client does not even compile
+ * with one, but the shared `database()` would). `withSchema` names a schema
+ * outright: any but the bank's counts.
+ */
+const KYSELY_TABLE = new RegExp(
+  `\\b(?:selectFrom|insertInto|replaceInto|updateTable|deleteFrom|mergeInto|using|(?:inner|left|right|full|cross)Join(?:Lateral)?|table|ref|id)\\s*\\(\\s*["'\`]\\s*"?(${SCHEMAS})"?\\s*(?:\\.|["'\`]\\s*,)`,
+  "gi",
+);
+const OTHER_WITH_SCHEMA = /\bwithSchema\s*\(\s*(?!["'`]bank["'`]\s*\))/gi;
+/**
+ * Another way to the database than the bank's own client (`core/client.ts`,
+ * on the bank's tables only): the shared typed client (`@/db`, every
+ * schema), raw postgres.js, or a pool or client of one's own.
+ */
+const OTHER_CLIENT =
+  /\b(?:from|import|require)\s*\(?\s*["'](?:@\/db|@\/db\/index|@\/db\/connect|@\/server\/postgres|postgres|pg|kysely-postgres-js)["']|\b(?:postgresPool|createPool)\s*\(|\bnew\s+Kysely\b/;
+/**
+ * SQL built from strings, which no parameter protects: postgres.js's
+ * `.unsafe(`, and the typed client's `sql.raw(`, `sql.lit(` and
+ * `CompiledQuery.raw(`.
+ */
+const RAW_SQL =
+  /\.unsafe\s*\(|\bsql\s*\.\s*(?:raw|lit)\s*\(|\bCompiledQuery\s*\.\s*raw\s*\(/;
+
 /** What a growth migration must be able to write: register its own table, harden a function. */
 const ALLOWED_SQL = [
   /\binsert\s+into\s+access\s*\.\s*owned_tables\s*(?:\([^)]*\)\s*)?values\s*\(\s*'bank\.[a-z0-9_]+'\s*\)\s*(?:on\s+conflict\s+do\s+nothing)?/gi,
@@ -161,7 +192,20 @@ const ALLOWED_SQL = [
 const SEARCH_PATH =
   /\bset\s+(?:local\s+|session\s+)?(?:search_path\b(?!\s*(?:=|to)\s*''(?=\s|;|,|$))|role\b)/i;
 const CREATE_SCHEMA = /\bcreate\s+schema\b/i;
-const OWNER_PREDICATE = /\bowner\s*(?:=|:)/gi;
+/**
+ * An Owner predicate, in each form the bank's code writes one: SQL and object
+ * keys (`owner = $1`, `{ owner: ctx.owner }`), the typed client's
+ * `.where("owner", "=", …)`, `.where("p.owner", "in", …)` and
+ * `.whereRef("k.owner", "=", "c.owner")` or `.innerJoin(…, "k.owner",
+ * "c.owner")`, and the shorthand property or argument (`{ owner, kind }`,
+ * `post(tx, owner, …)`, a line `owner,`).
+ */
+const OWNER_PREDICATES = [
+  /\bowner\s*(?:=|:)/gi,
+  /["'`](?:[a-z_][a-z0-9_]*\.)?owner["'`]\s*,\s*["'`](?:=|in|is|(?:[a-z_][a-z0-9_]*\.)?owner)["'`]/gi,
+  // Not `${owner}`: a value in a SQL template, counted by `owner =` before it.
+  /(?:^|(?<!\$)\{|[(,])\s*owner\s*(?=,|\}|$)/gi,
+];
 /**
  * Reading the environment: `process` used as a value (`process.env`,
  * `process["env"]`, `= process`, `(process)`), `node:process`, other
@@ -196,8 +240,16 @@ const lineOf = (text, index) => {
   return text.slice(start, end === -1 ? undefined : end).trim();
 };
 
-const count = (lines, pattern) =>
-  lines.reduce((sum, line) => sum + (line.match(pattern)?.length ?? 0), 0);
+const count = (lines, patterns) =>
+  lines.reduce(
+    (sum, line) =>
+      sum +
+      patterns.reduce(
+        (hits, pattern) => hits + (line.match(pattern)?.length ?? 0),
+        0,
+      ),
+    0,
+  );
 
 /** The content of a pull request's diff that must not land unseen, each with why. */
 export function contentFindings(files) {
@@ -245,6 +297,28 @@ export function contentFindings(files) {
         why: `SQL names another schema: ${lineOf(text, match.index)}`,
       });
     }
+    if (!isSql && !path.endsWith(".md")) {
+      for (const match of [
+        ...text.matchAll(KYSELY_TABLE),
+        ...text.matchAll(OTHER_WITH_SCHEMA),
+      ]) {
+        out.push({
+          path,
+          why: `a query names another schema: ${lineOf(text, match.index)}`,
+        });
+      }
+      for (const line of text.split("\n")) {
+        if (OTHER_CLIENT.test(line)) {
+          out.push({
+            path,
+            why: `reaches the database outside the bank's client: ${line.trim()}`,
+          });
+        }
+        if (RAW_SQL.test(line)) {
+          out.push({ path, why: `builds SQL from strings: ${line.trim()}` });
+        }
+      }
+    }
     for (const line of text.split("\n")) {
       if (SEARCH_PATH.test(line) || CREATE_SCHEMA.test(line)) {
         out.push({
@@ -254,11 +328,11 @@ export function contentFindings(files) {
       }
     }
     const lost =
-      count(removed, OWNER_PREDICATE) - count(added, OWNER_PREDICATE);
+      count(removed, OWNER_PREDICATES) - count(added, OWNER_PREDICATES);
     if (lost > 0) {
       out.push({
         path,
-        why: `removes ${lost} Owner predicate(s) (owner = / owner:)`,
+        why: `removes ${lost} Owner predicate(s) (owner = / owner: / .where("owner", "=", …) / { owner })`,
       });
     }
   }
