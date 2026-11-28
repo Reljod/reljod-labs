@@ -1,0 +1,13 @@
+# Squawk lints every migration a branch adds (scripts/db/check.mjs, run by the
+# pre-push hook and the db workflow) for changes that lock or break the live
+# database. Rules: https://squawkhq.com/docs/rules
+pg_version = "17.0"
+# Atlas runs each migration file in its own transaction.
+assume_in_transaction = true
+excluded_rules = [
+  # The schema uses text with CHECK (char_length ...) everywhere, by design.
+  "prefer-text-field",
+  # Small tables keyed by identity columns; int is a deliberate choice per column.
+  "prefer-bigint-over-int",
+  "prefer-bigint-over-smallint",
+]

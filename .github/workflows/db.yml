@@ -1,0 +1,77 @@
+name: db
+
+# The database checks on every pull request and every push to main. No
+# secrets and no live database: everything runs against throwaway databases
+# built in the runner from supabase/migrations
+# (docs/engineering/database.md).
+#
+# - rules: scripts/db/check.mjs, the same check as the pre-push hook
+#   (committed, named, atlas.sum, append-only, ordered, row level security,
+#   Squawk, the raw-SQL ratchet). Seconds.
+# - schema: every migration applies to a fresh Supabase Postgres, the
+#   committed types (src/db/types.generated.ts) match what the migrations
+#   produce, and the DDL guard refuses schema changes outside a migration run.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Migration rules
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: |
+          if [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            node scripts/db/check.mjs
+          else
+            node scripts/db/check.mjs --base "$BASE"
+          fi
+
+  schema:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Pull the pinned images
+        run: |
+          docker pull -q supabase/postgres:17.11.0.018
+          docker pull -q arigaio/atlas:1.4.1-alpine
+          docker pull -q postgres:17
+      - name: Every migration applies to a fresh database
+        run: node scripts/db/dev.mjs --check
+      - name: The committed types match the migrations
+        run: node scripts/db/types.mjs --check
+      - name: The DDL guard refuses changes outside a migration run
+        run: node scripts/db/guard.test.mjs
+      - name: Database tests
+        run: pnpm test:demo-db && pnpm test:bank-db && pnpm test:sql

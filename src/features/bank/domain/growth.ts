@@ -23,7 +23,11 @@ export const ALLOWED_PREFIXES = [
   "fixtures/bank/",
   "docs/adr/",
 ] as const;
-export const ALLOWED_FILES = ["e2e/bank.spec.ts"] as const;
+// atlas.sum changes with every new migration (docs/engineering/database.md).
+export const ALLOWED_FILES = [
+  "e2e/bank.spec.ts",
+  "supabase/migrations/atlas.sum",
+] as const;
 /** A new bank migration may be added; no migration may be changed or removed. */
 export const ALLOWED_NEW_MIGRATION =
   /^supabase\/migrations\/\d{14}_[a-z0-9_]*bank[a-z0-9_]*\.sql$/;

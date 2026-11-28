@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Installed by `pnpm install` (the `prepare` script sets core.hooksPath to
+# .githooks). Refuses a push that breaks the migration rules
+# (docs/engineering/database.md); CI checks the same and more, so skipping the
+# hook (--no-verify) only moves the failure to the pull request.
+set -euo pipefail
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+# Nothing to check on a branch delete.
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+  [ "$local_sha" = "0000000000000000000000000000000000000000" ] && exit 0
+done
+
+node scripts/db/check.mjs
+
+# When this branch adds migrations and Docker is here, prove the committed
+# types still match them (CI does this on every pull request regardless).
+base="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+if [ -n "$base" ] && git diff --name-only "$base"...HEAD -- supabase/migrations | grep -q '\.sql$'; then
+  if docker info >/dev/null 2>&1; then
+    node scripts/db/types.mjs --check
+  else
+    echo "pre-push: Docker is not running, so the generated types were not checked; CI will." >&2
+  fi
+fi

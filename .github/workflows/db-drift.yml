@@ -1,0 +1,65 @@
+name: db-drift
+
+# Every night: is the live Supabase schema exactly what supabase/migrations
+# says (docs/engineering/database.md)? Read-only: SELECTs, pg_dump and the
+# migration history, never a write. On drift it fails and opens (or
+# comments on) a `db-drift` issue with the differences. Merged migrations not
+# yet applied are reported in the summary, not as drift.
+
+on:
+  schedule:
+    - cron: "17 18 * * *" # 04:17 in Sydney
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: db-drift
+  cancel-in-progress: true
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Deployment branches: main only, no reviewer; LIVE_READONLY_DATABASE_URL
+    # logs in as a role that can read the catalog and nothing more.
+    environment: supabase-readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Pull the pinned images
+        run: |
+          docker pull -q supabase/postgres:17.11.0.018
+          docker pull -q arigaio/atlas:1.4.1-alpine
+          docker pull -q postgres:17
+      - name: Compare live with the migration files
+        id: drift
+        env:
+          LIVE_DATABASE_URL: ${{ secrets.LIVE_READONLY_DATABASE_URL }}
+        run: |
+          set +e
+          node scripts/db/drift.mjs 2> drift.txt
+          status=$?
+          cat drift.txt
+          { echo '```'; cat drift.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # 2 = in sync, with merged migrations waiting for db-apply.
+          [ "$status" -eq 0 ] || [ "$status" -eq 2 ]
+      - name: Open or update the drift issue
+        if: failure() && steps.drift.outputs.status == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          body="$(printf 'The nightly check found the live schema differs from supabase/migrations (run %s).\n\nFix it with a migration, or find who changed live outside one (`access.ddl_log`). docs/engineering/database.md, "When the drift check fails".\n\n```\n%s\n```\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$(head -c 60000 drift.txt)")"
+          number="$(gh issue list --repo "$GITHUB_REPOSITORY" --label db-drift --state open --json number --jq '.[0].number')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "Live schema drift" --label db-drift --body "$body"
+          fi

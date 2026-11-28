@@ -37,7 +37,7 @@ These do not depend on the review or its label, so they hold even if a review or
 - evaluates code (`eval(`, `new Function(`), renders raw HTML (`dangerouslySetInnerHTML`), or builds SQL from strings (`.unsafe(`, string concatenation into a query);
 - writes `bank.postings`, `bank.journal_entries` or `bank.account_balances` other than through `post()`, or removes a `requireStaff(`, `can(`, `assertCan(`, `auditIn(` or `takeRate(` call;
 - deletes or skips a test (`it.skip`, `describe.skip`, `test.skip` added, a test file removed), or loosens an assertion;
-- adds a file under `supabase/migrations/`: migrations are applied by hand, so **hold** and say "apply `<file>`, then merge by hand".
+- adds a file under `supabase/migrations/`: a migration reaches the live project only through the `db-apply` workflow, which the owner runs, so **hold** and say "merge by hand, then run db-apply for `<file>`".
 - touches a file outside the allowlist, even if the guard passed (the same list as `ALLOWED_PREFIXES`, `ALLOWED_FILES` and `ALLOWED_NEW_MIGRATION` in `scripts/bank-growth-guard.mjs` on `main`; a rename counts the path it came from);
 - adds SQL, in a migration or in a query in code, that names any schema other than `bank.` (`access.`, `public.`, `auth.`, `storage.`, `cron.`, another demo's schema, `pg_catalog.`, ...), or changes `search_path`, a role or a schema;
 - removes an Owner predicate (`owner =` or `owner:`, in a query, a `where` or an object passed to a write) without the same predicate coming back in the same file;

@@ -55,7 +55,7 @@ Within the bank:
 - Money moves only through `bank.post_entry` (`post()` in `core/ledger.ts`), in integer minor units, inside the command's transaction, with an Audit event (`auditIn`) in the same transaction. Never update a balance, an entry or a posting directly.
 - Every query is scoped to the Owner. Every write handler checks the Role through the command's `action`.
 - Rules are data (`domain/rules.ts`); the checks that apply them are pure code (`domain/checks.ts`) and only code decides.
-- Prefer a change that needs no migration (the bank's migrations are applied by hand). If one is truly needed, add the file, make the feature degrade cleanly while the table is missing, and say in the pull request body, in bold, that a migration must be applied.
+- Prefer a change that needs no migration (a migration reaches the live project only when the owner runs the `db-apply` workflow after the merge). If one is truly needed, start it with `pnpm db:new bank_<name>`, write it, run `pnpm db:hash`, `pnpm db:types` and `pnpm db:check` (rules: `docs/engineering/database.md`), make the feature degrade cleanly while the table is missing, and say in the pull request body, in bold, that a migration must be applied.
 - Add or extend unit tests for what you changed (`src/features/bank/**/*.test.ts`), including a case where it refuses.
 - Keep the UI in the Colonnade style and built from `src/features/bank/components/ui.tsx`, reading with `useRead` and writing with `useCommand`.
 - No new dependencies. No secrets, tokens or environment files: do not read, print or add them.

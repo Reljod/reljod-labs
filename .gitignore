@@ -54,3 +54,6 @@ __pycache__/
 
 # Rendered casework fixtures (sources are committed; `pnpm seed:casework` renders and uploads them)
 /fixtures/casework/out/
+
+# scripts/db/guard.test.mjs scratch migration directories
+/.guard-test-*

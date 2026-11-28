@@ -22,7 +22,8 @@
       "!fixtures/loupe",
       "!public/loupe/samples",
       "!src/features/loupe/**/*.generated.json",
-      "!fixtures/canvas/catalog.json"
+      "!fixtures/canvas/catalog.json",
+      "!src/db/types.generated.ts"
     ]
   },
   "formatter": {
