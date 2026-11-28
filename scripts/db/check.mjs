@@ -18,9 +18,9 @@
 //      files apply in the order they merge;
 //   6. a new migration enables row level security on every table it creates;
 //   7. Squawk finds nothing in a new migration (.squawk.toml);
-//   8. no file outside scripts/db/raw-sql-allowlist.txt reaches Postgres
-//      through raw postgres.js (new code uses the typed client, src/db), and
-//      the allowlist names no file that no longer needs it.
+//   8. nothing reaches Postgres through raw postgres.js: only the typed
+//      client (src/db) and the pool under it (src/server/postgres.ts) import
+//      it, so every query is checked against the migrations.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -191,14 +191,7 @@ if (base) {
   }
 }
 
-// 8. Raw postgres.js, ratcheted.
-const allowlistPath = join(ROOT, "scripts", "db", "raw-sql-allowlist.txt");
-const allowlist = new Set(
-  readFileSync(allowlistPath, "utf8")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("#")),
-);
+// 8. Raw postgres.js, nowhere but under the typed client.
 const sources = git(
   "ls-files",
   "--cached",
@@ -217,7 +210,7 @@ const sources = git(
       /\.(ts|tsx|mts|mjs)$/.test(p) &&
       !p.startsWith("scripts/db/") &&
       !p.startsWith("src/db/") &&
-      p !== "src/server/postgres.ts",
+      !p.startsWith("src/server/postgres"),
   );
 const RAW =
   /from\s+["'](postgres|@\/server\/postgres|(?:\.{1,2}\/)+(?:[\w-]+\/)*db)["']/;
@@ -232,16 +225,9 @@ for (const path of sources) {
   if (RAW.test(text)) raw.add(path);
 }
 for (const path of raw) {
-  if (!allowlist.has(path))
-    fail(
-      `${path} uses raw postgres.js. Query through the typed client instead (\`database()\` from "@/db", docs/engineering/database.md).`,
-    );
-}
-for (const path of allowlist) {
-  if (!raw.has(path))
-    fail(
-      `${path} no longer uses raw postgres.js: remove it from scripts/db/raw-sql-allowlist.txt.`,
-    );
+  fail(
+    `${path} uses raw postgres.js. Query through the typed client instead (\`database()\` from "@/db", docs/engineering/database.md).`,
+  );
 }
 
 if (errors.length) {

@@ -1,13 +1,11 @@
 import "server-only";
-import type postgres from "postgres";
 import { postgresPool } from "@/db/connect";
 import { dbStats } from "./db-stats";
 
 /*
- * The shared postgres.js pool. New code queries through the typed client
- * (`database()` from `@/db`), which runs on this same pool; `db()`, `Db` and
- * `jsonb` stay only for the features still on raw postgres.js
- * (`scripts/db/raw-sql-allowlist.txt`).
+ * The shared postgres.js pool, under the typed client: every query goes
+ * through `database()` from `@/db`, which runs on this pool. Nothing else
+ * imports it (scripts/db/check.mjs refuses raw postgres.js anywhere else).
  */
 
 export { isoTimestamp } from "@/db/connect";
@@ -48,14 +46,4 @@ let shared: Pool | undefined;
 export function db(): Pool {
   shared ??= createPool(6);
   return shared;
-}
-
-/** The pool, or a transaction on it: what a function takes when it may run inside either. */
-export type Db =
-  | Pool
-  | postgres.TransactionSql<Pool extends postgres.Sql<infer T> ? T : never>;
-
-/** A value for a `jsonb` column or argument. */
-export function jsonb(db: Db, value: unknown) {
-  return db.json(value as never);
 }

@@ -1,5 +1,0 @@
-# Files that still reach Postgres through raw postgres.js (tagged-template
-# SQL whose rows the compiler cannot check). scripts/db/check.mjs fails when a
-# file not listed here does, and when a listed file no longer does, so this
-# list only shrinks: port a file to the typed client (database() from "@/db",
-# docs/engineering/database.md) and delete its line. Do not add lines.

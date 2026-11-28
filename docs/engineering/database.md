@@ -42,7 +42,7 @@ A migration:
 
 | Check | Where | What it refuses |
 | --- | --- | --- |
-| `scripts/db/check.mjs` | pre-push hook, `db` workflow (`rules`) | an uncommitted migration (the global gitignore drops `*.sql`), a bad name or a shared version, a stale `atlas.sum`, an edited or deleted merged migration, a version not after `main`'s newest, a table without row level security, a Squawk finding, a new file using raw postgres.js |
+| `scripts/db/check.mjs` | pre-push hook, `db` workflow (`rules`) | an uncommitted migration (the global gitignore drops `*.sql`), a bad name or a shared version, a stale `atlas.sum`, an edited or deleted merged migration, a version not after `main`'s newest, a table without row level security, a Squawk finding, raw postgres.js outside `src/db/` |
 | `scripts/db/dev.mjs --check` | `db` workflow (`schema`) | migrations that do not apply, in order, to a fresh Supabase Postgres |
 | `scripts/db/types.mjs --check` | pre-push (when migrations change and Docker runs), `db` workflow | `src/db/types.generated.ts` out of step with the migrations |
 | `scripts/db/guard.test.mjs` | `db` workflow | a DDL guard that lets a change through outside a migration run, or blocks one inside |
@@ -112,14 +112,9 @@ await database().transaction().execute(async (trx) => {
 - Code outside Next (the e2e suite, `scripts/*.mts` under plain Node) cannot import `@/db` (`server-only`). It uses `connect(url)` from `src/db/connect.ts`: the same pool settings on a pool of its own, ended with `destroy()`. A script run by Node names the file with its `.ts` extension (`../src/db/connect.ts`, with the `@ts-expect-error TS5097` comment other scripts carry).
 - Unit tests mock `@/db` with `recordingDatabase()` from `src/db/testing.ts`: a client that compiles each statement as Postgres would get it, records it and answers from the test, so a test can assert the SQL and its parameters.
 
-### Moving a file off raw postgres.js
+### No raw postgres.js
 
-`scripts/db/raw-sql-allowlist.txt` lists the files that still use raw postgres.js, whose tagged-template rows nothing checks. The check fails when a file not on the list starts using it, and when a file on the list stops (so the line gets deleted). The list only shrinks. To port a file:
-
-1. Replace each query with the builder; keep a query as a typed `sql` fragment only when the builder cannot express it.
-2. Delete the hand-written row types; take them from `Row<…>` or from the query's result.
-3. Run the feature's unit tests and, when it has them, its database tests (`pnpm test:demo-db`, `pnpm test:bank-db`, which build a fresh database from the migrations).
-4. Delete its line from the allowlist; `pnpm db:check` and `pnpm typecheck`.
+Every query in the repo went through the typed client by 2026-11-29 (the ports in PRs #97 to #100). `scripts/db/check.mjs` refuses any file that imports `postgres` or `@/server/postgres` outside `src/db/` and the pool itself, so a query whose rows nothing checks cannot come back. A unit test fakes the database with `recordingDatabase()` (`src/db/testing.ts`), which records each statement compiled as Postgres receives it; a repository's real behaviour is tested by its `*.db.test.ts` against a fresh database (`pnpm test:demo-db`, `pnpm test:bank-db`).
 
 ## Local databases
 
