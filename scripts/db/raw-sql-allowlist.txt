@@ -31,8 +31,6 @@ src/features/bank/server/workflows.ts
 src/features/client-manager/server/caps.ts
 src/features/client-manager/server/db.ts
 src/features/client-manager/server/repository.ts
-src/features/operator/server/db.ts
-src/features/operator/server/repository.ts
 src/features/switchboard/server/calls.ts
 src/features/switchboard/server/caps.ts
 src/features/switchboard/server/container.ts

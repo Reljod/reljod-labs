@@ -24,7 +24,7 @@
     "db:drift": "node scripts/db/drift.mjs",
     "test:sql": "node scripts/db/test-db.mjs --sql supabase/tests/document_compliance_rules_audit.test.sql",
     "test:bank-db": "node scripts/db/test-db.mjs src/features/bank/core/bank.db.test.ts",
-    "test:demo-db": "node scripts/db/test-db.mjs src/features/access src/features/document-compliance src/features/ledger src/features/casework src/features/name-extraction src/features/loupe src/features/harness src/features/canvas src/features/process-transfer src/platform/rate",
+    "test:demo-db": "node scripts/db/test-db.mjs src/features/access src/features/document-compliance src/features/ledger src/features/casework src/features/name-extraction src/features/loupe src/features/harness src/features/canvas src/features/process-transfer src/features/operator src/platform/rate",
     "seed:document-compliance": "node --env-file=.env.local scripts/seed-document-compliance.mts",
     "seed:casework": "NODE_USE_ENV_PROXY=1 node scripts/seed-casework.mts",
     "render:casework": "node fixtures/casework/render.mjs",
