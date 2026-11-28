@@ -42,7 +42,7 @@ import type {
   RunRepository,
   RunWorkflows,
 } from "../ports";
-import { type ActiveRun, type RunRow, toRunView } from "../run-row";
+import { type ActiveRun, iso, type RunRow, toRunView } from "../run-row";
 import type { SettingsService } from "./settings";
 
 /** Who a call is for: the Owner whose Runs it may touch, the visitor whose caps it spends. */
@@ -119,7 +119,7 @@ export function createRunService(ports: RunPorts): RunService {
   async function activeRun(owner: Owner): Promise<ActiveRun | null> {
     let live: ActiveRun | null = null;
     for (const run of await runs.active(owner)) {
-      if (ports.now() - run.started_at.getTime() > STALE_RUN_MS) {
+      if (ports.now() - new Date(run.started_at).getTime() > STALE_RUN_MS) {
         const reason = "The pipeline stopped responding.";
         const ended = await runs.markStopped(run.id, owner, reason, "failed");
         if (ended) {
@@ -186,7 +186,7 @@ export function createRunService(ports: RunPorts): RunService {
       await runs.setFields(runId, {
         status: "failed",
         error: "The pipeline could not start. Try again.",
-        completed_at: new Date(ports.now()),
+        completed_at: new Date(ports.now()).toISOString(),
       });
       throw error;
     }
@@ -399,7 +399,8 @@ export function createRunService(ports: RunPorts): RunService {
             status: "stopped",
             stages: stopped.stages,
             error: stopped.error,
-            completedAt: stopped.completed_at?.toISOString() ?? null,
+            completedAt:
+              stopped.completed_at === null ? null : iso(stopped.completed_at),
           });
         } catch {
           // The events route ends a stopped Run's stream by itself.

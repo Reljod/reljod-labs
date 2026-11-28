@@ -1,3 +1,4 @@
+import type { Row } from "@/db";
 import type { ModelCall, ModelChoice } from "../domain/models";
 import type { Process, Watch } from "../domain/process";
 import type { CheckResult, ReviewFinding, Rule } from "../domain/rules";
@@ -17,18 +18,17 @@ import type {
  * so the services and their tests use them without a database.
  */
 
-export type RunRow = {
-  id: string;
-  owner: string;
-  visitor_hash: string;
+/**
+ * A `process_transfer.runs` row, its constrained words and jsonb columns
+ * narrowed to what this feature writes into them. Timestamps are ISO strings
+ * (`2026-11-27T10:00:00.123456+00:00`), as the typed client reads them.
+ */
+export type RunRow = Omit<Row<"process_transfer.runs">, keyof RunJson> &
+  RunJson;
+
+type RunJson = {
   source_kind: "sample" | "upload";
-  sample_slug: string | null;
-  recording_path: string | null;
-  recording_name: string | null;
-  recording_type: string | null;
   status: RunStatus;
-  title: string;
-  workflow_run_id: string | null;
   stages: StageState[];
   watch: Watch | null;
   process: Process | null;
@@ -39,26 +39,20 @@ export type RunRow = {
   /** The grounding Check as Verify computed it; kept for every later Redo. */
   grounding: CheckResult | null;
   rules: Rule[];
-  rules_version: number;
   models: ModelChoice;
   logs: RunLog[];
-  cost_usd: string | number;
-  redos: number;
-  error: string | null;
-  created_at: Date;
-  started_at: Date;
-  completed_at: Date | null;
 };
 
 /** What the one-active-Run gate needs of a Run still going: never its jsonb columns. */
 export type ActiveRun = Pick<RunRow, "id" | "title" | "started_at">;
 
-export type SettingsRow = {
-  owner: string;
-  rule_overrides: unknown;
-  models: unknown;
-  version: number;
-};
+export type SettingsRow = Pick<
+  Row<"process_transfer.settings">,
+  "owner" | "rule_overrides" | "models" | "version"
+>;
+
+/** A timestamp as Handover's answers carry it: `toISOString()`'s UTC form with a `Z`. */
+export const iso = (value: string): string => new Date(value).toISOString();
 
 export function sourceOf(
   row: Pick<RunRow, "source_kind" | "sample_slug" | "recording_name">,
@@ -79,8 +73,8 @@ export function toRunView(
     status: row.status,
     source: sourceOf(row),
     videoUrl,
-    createdAt: row.created_at.toISOString(),
-    completedAt: row.completed_at?.toISOString() ?? null,
+    createdAt: iso(row.created_at),
+    completedAt: row.completed_at === null ? null : iso(row.completed_at),
     stages: row.stages,
     watch: row.watch,
     process: row.process,

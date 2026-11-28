@@ -62,11 +62,11 @@ function row(overrides: Partial<RunRow> = {}): RunRow {
       review: "google/gemini-3.8-flash",
     },
     logs: [],
-    cost_usd: 0,
+    cost_usd: "0",
     redos: 0,
     error: null,
-    created_at: new Date(0),
-    started_at: new Date(0),
+    created_at: "1970-01-01T00:00:00+00:00",
+    started_at: "1970-01-01T00:00:00+00:00",
     completed_at: null,
     ...overrides,
   };
@@ -77,7 +77,7 @@ function runPorts(
   options: {
     rows?: RunRow[];
     totals?: Partial<Awaited<ReturnType<RunRepository["workTotals"]>>>;
-    active?: { id: string; title: string; started_at: Date }[];
+    active?: { id: string; title: string; started_at: string }[];
     uploadsToday?: number;
   } = {},
 ) {
@@ -248,7 +248,9 @@ describe("caps are taken before any paid work starts", () => {
 
   it("refuses a second Run while one is going, even for the e2e suite", async () => {
     const { service, calls } = runPorts({
-      active: [{ id: "x", title: "Going", started_at: new Date(1e12) }],
+      active: [
+        { id: "x", title: "Going", started_at: new Date(1e12).toISOString() },
+      ],
     });
     await expect(
       service.start(
