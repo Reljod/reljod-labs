@@ -1,7 +1,7 @@
 import "server-only";
-import type postgres from "postgres";
+import type { ExpressionBuilder, Kysely } from "kysely";
+import { type DB, database, type NewRow, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
-import { type Pool, db as sharedDb } from "@/server/postgres";
 import { LimitError } from "../errors";
 import type { Visitor } from "../request/visitor";
 
@@ -39,9 +39,12 @@ export interface RateLimiter<K extends string> {
   used(who: Visitor, kinds: readonly K[]): Promise<Record<K, number>>;
 }
 
+/** Every `<schema>.rate_hits` table the migrations have. */
+export type RateHitsTable = Extract<keyof DB, `${string}.rate_hits`>;
+
 type Config<K extends string> = {
   /** `<schema>.rate_hits`: `visitor_hash`, the kind column, `created_at`. */
-  table: `${string}.rate_hits`;
+  table: RateHitsTable;
   /** The column naming what was spent (`kind`, or Helio's `bucket`). */
   kindColumn?: "kind" | "bucket";
   /** The table has a `units` column (Prism, Helio); otherwise one row is one unit. */
@@ -49,8 +52,8 @@ type Config<K extends string> = {
   /** The table has an `owner` column (a workspace foreign key) that must be filled. */
   owner?: boolean;
   caps: Record<K, readonly Cap<K>[]>;
-  /** The pool; the shared one unless a test gives its own. */
-  db?: () => Pool;
+  /** The typed client; the shared one unless a test gives its own. */
+  db?: () => Kysely<DB>;
 };
 
 /**
@@ -88,58 +91,91 @@ const SWEEP_EVERY = 25;
 export function pgRateLimiter<K extends string>(
   config: Config<K>,
 ): RateLimiter<K> {
-  const pool = config.db ?? sharedDb;
+  const client = config.db ?? database;
+  const { table } = config;
   const kindColumn = config.kindColumn ?? "kind";
-  const schema = config.table.split(".")[0];
+  const schema = table.split(".")[0];
+  const dayAgo = sql<string>`now() - interval '1 day'`;
+  const hourAgo = sql<string>`now() - interval '1 hour'`;
   return {
     async take(kind, who, options = {}) {
       if (who.trusted) return;
       const caps = config.caps[kind];
       const units = Math.max(1, Math.floor(options.units ?? 1));
       const lock = capLock(schema, kind, who, caps);
-      const kindsOf = (cap: Cap<K>) => cap.across ?? [kind];
-      const counted = [...new Set(caps.flatMap(kindsOf))] as string[];
-      const refusal = await pool().begin(async (tx) => {
-        await tx`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`;
-        // One sweeper at a time per table: concurrent deletes could deadlock.
-        if (Math.random() * SWEEP_EVERY < 1) {
-          const [sweep] = await tx<{ mine: boolean }[]>`
-            select pg_try_advisory_xact_lock(hashtextextended(${`${schema}:sweep`}, 0)) as mine`;
-          if (sweep?.mine)
-            await tx`delete from ${tx(config.table)} where created_at < now() - interval '1 day'`;
-        }
-        const amount = (cap: Cap<K>) => {
-          const where = tx`${tx(kindColumn)} in ${tx([...kindsOf(cap)] as string[])}
-            ${cap.scope === "visitor" ? tx`and visitor_hash = ${who.hash}` : tx``}
-            ${cap.window === "hour" ? tx`and created_at > now() - interval '1 hour'` : tx``}`;
-          return config.units
-            ? tx`coalesce(sum(units) filter (where ${where}), 0)::int`
-            : tx`(count(*) filter (where ${where}))::int`;
-        };
-        // One query counts every cap: a column per cap.
-        const columns = () =>
-          caps
-            .map((cap, index) => tx`${amount(cap)} as ${tx(`c${index}`)}`)
-            .reduce((all, column) => tx`${all}, ${column}`);
-        const [row] = caps.length
-          ? await tx<Record<string, number>[]>`
-              select ${columns()}
-              from ${tx(config.table)}
-              where ${tx(kindColumn)} in ${tx(counted)} and created_at > now() - interval '1 day'`
-          : [];
-        const over = caps.find(
-          (cap, index) => (row?.[`c${index}`] ?? 0) + units > cap.max,
-        );
-        if (over) return over.message;
-        const hit: Record<string, unknown> = {
-          visitor_hash: who.hash,
-          [kindColumn]: kind,
-        };
-        if (config.units) hit.units = units;
-        if (config.owner) hit.owner = options.owner ?? null;
-        await tx`insert into ${tx(config.table)} ${tx(hit)}`;
-        return null;
-      });
+      const kindsOf = (cap: Cap<K>): string[] => [...(cap.across ?? [kind])];
+      const counted = [...new Set(caps.flatMap(kindsOf))];
+      const refusal = await client()
+        .transaction()
+        .execute(async (trx) => {
+          await sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`.execute(
+            trx,
+          );
+          // One sweeper at a time per table: concurrent deletes could deadlock.
+          if (Math.random() * SWEEP_EVERY < 1) {
+            const { rows } = await sql<{ mine: boolean }>`
+              select pg_try_advisory_xact_lock(hashtextextended(${`${schema}:sweep`}, 0)) as mine`.execute(
+              trx,
+            );
+            if (rows[0]?.mine)
+              await trx
+                .deleteFrom(table)
+                .where("created_at", "<", dayAgo)
+                .execute();
+          }
+          // What one cap has used: a count (or a sum of units) over its hits.
+          const amount = (
+            eb: ExpressionBuilder<DB, RateHitsTable>,
+            cap: Cap<K>,
+          ) => {
+            const where = eb.and([
+              eb(eb.ref(kindColumn), "in", kindsOf(cap)),
+              ...(cap.scope === "visitor"
+                ? [eb("visitor_hash", "=", who.hash)]
+                : []),
+              ...(cap.window === "hour"
+                ? [eb("created_at", ">", hourAgo)]
+                : []),
+            ]);
+            return config.units
+              ? eb.cast<number>(
+                  eb.fn.coalesce(
+                    eb.fn.sum<number>("units").filterWhere(where),
+                    sql.lit(0),
+                  ),
+                  "integer",
+                )
+              : eb.cast<number>(eb.fn.countAll().filterWhere(where), "integer");
+          };
+          // One query counts every cap: a column per cap.
+          const row = caps.length
+            ? await trx
+                .selectFrom(table)
+                .select((eb) =>
+                  caps.map((cap, index) => amount(eb, cap).as(`c${index}`)),
+                )
+                .where((eb) => eb(eb.ref(kindColumn), "in", counted))
+                .where("created_at", ">", dayAgo)
+                .executeTakeFirst()
+            : undefined;
+          const over = caps.find(
+            (cap, index) => (row?.[`c${index}`] ?? 0) + units > cap.max,
+          );
+          if (over) return over.message;
+          // The columns this table has, from the config: the kind column under
+          // its name, `units` and `owner` only where the table has them.
+          const hit: Record<string, unknown> = {
+            visitor_hash: who.hash,
+            [kindColumn]: kind,
+          };
+          if (config.units) hit.units = units;
+          if (config.owner) hit.owner = options.owner ?? null;
+          await trx
+            .insertInto(table)
+            .values(hit as NewRow<typeof table>)
+            .execute();
+          return null;
+        });
       if (refusal) throw new LimitError(refusal);
     },
 
@@ -149,18 +185,25 @@ export function pgRateLimiter<K extends string>(
         number
       >;
       if (who.trusted || kinds.length === 0) return zero;
-      const sql = pool();
-      const amount = config.units
-        ? sql`coalesce(sum(units), 0)`
-        : sql`count(*)`;
-      const rows = await sql<{ kind: K; used: number }[]>`
-        select ${sql(kindColumn)} as kind, (${amount})::int as used
-        from ${sql(config.table)}
-        where visitor_hash = ${who.hash}
-          and created_at > now() - interval '1 hour'
-          and ${sql(kindColumn)} in ${sql(kinds as readonly string[] as string[])}
-        group by 1`;
-      for (const row of rows) zero[row.kind] = row.used;
+      const rows = await client()
+        .selectFrom(table)
+        .select((eb) => [
+          eb.ref(kindColumn).as("kind"),
+          eb
+            .cast<number>(
+              config.units
+                ? eb.fn.coalesce(eb.fn.sum<number>("units"), sql.lit(0))
+                : eb.fn.countAll(),
+              "integer",
+            )
+            .as("used"),
+        ])
+        .where("visitor_hash", "=", who.hash)
+        .where("created_at", ">", hourAgo)
+        .where((eb) => eb(eb.ref(kindColumn), "in", [...kinds]))
+        .groupBy(kindColumn)
+        .execute();
+      for (const row of rows) zero[row.kind as K] = row.used;
       return zero;
     },
   };

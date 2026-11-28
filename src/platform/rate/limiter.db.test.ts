@@ -18,12 +18,17 @@ describe.skipIf(!run)(
   async () => {
     if (url) vi.stubEnv("DATABASE_URL", url);
     const { createPool } = await import("@/server/postgres");
+    const { kysely } = await import("@/db/connect");
     const { pgRateLimiter } = await import("./limiter");
     const { LimitError } = await import("../errors");
     // Collected (not run) even when skipped: no pool without a database.
     const pool = run
       ? createPool(2)
       : (null as unknown as ReturnType<typeof createPool>);
+    // The limiter's typed client, on this test's pool (ended below).
+    const client = run
+      ? kysely(pool)
+      : (null as unknown as ReturnType<typeof kysely>);
     const who = { hash: `test-${randomUUID()}`, trusted: false };
 
     afterAll(async () => {
@@ -35,7 +40,7 @@ describe.skipIf(!run)(
     it("refuses the hit past a visitor's cap and records nothing for it", async () => {
       const limiter = pgRateLimiter<"walk" | "ask">({
         table: "floorwalk.rate_hits",
-        db: () => pool,
+        db: () => client,
         caps: {
           walk: [
             { scope: "visitor", window: "hour", max: 2, message: "two walks" },
@@ -59,7 +64,7 @@ describe.skipIf(!run)(
     it("never lets two requests at once both take the last place", async () => {
       const limiter = pgRateLimiter<"upload">({
         table: "floorwalk.rate_hits",
-        db: () => pool,
+        db: () => client,
         caps: {
           upload: [{ scope: "visitor", window: "day", max: 1, message: "one" }],
         },
@@ -77,7 +82,7 @@ describe.skipIf(!run)(
         table: "prism.rate_hits",
         units: true,
         owner: true,
-        db: () => pool,
+        db: () => client,
         caps: {
           refract: [
             {

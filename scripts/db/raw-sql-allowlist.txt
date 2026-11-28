@@ -93,4 +93,3 @@ src/features/switchboard/server/rules.ts
 src/features/switchboard/server/services/calls.ts
 src/features/switchboard/server/store.ts
 src/features/switchboard/server/wrapup-store.ts
-src/platform/rate/limiter.ts
