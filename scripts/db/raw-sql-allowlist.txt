@@ -28,14 +28,6 @@ src/features/bank/server/services/staff.ts
 src/features/bank/server/sessions.ts
 src/features/bank/server/staff.ts
 src/features/bank/server/workflows.ts
-src/features/canvas/server/catalog.ts
-src/features/canvas/server/conversations.ts
-src/features/canvas/server/rules.ts
-src/features/canvas/server/sandbox/image.ts
-src/features/canvas/server/sandbox/session.ts
-src/features/canvas/server/trail.ts
-src/features/canvas/server/views.ts
-src/features/canvas/server/workspace.ts
 src/features/client-manager/server/caps.ts
 src/features/client-manager/server/db.ts
 src/features/client-manager/server/repository.ts

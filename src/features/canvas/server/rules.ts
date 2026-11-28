@@ -1,5 +1,5 @@
 import "server-only";
-import { db, jsonb } from "@/server/postgres";
+import { database, jsonb, sql } from "@/db";
 import { normaliseRulebook } from "../domain/rules";
 import type { RulebookRepository } from "./ports";
 import { iso, trailIn } from "./trail";
@@ -7,19 +7,13 @@ import { iso, trailIn } from "./trail";
 /** The Owner's Rulebook Versions in Postgres (`canvas.rulebooks`, keyed by owner and version). */
 export const rulebookRepository: RulebookRepository = {
   async latest(owner) {
-    const [row] = await db()<
-      {
-        version: number;
-        rules: unknown;
-        changed: string[];
-        created_at: string;
-      }[]
-    >`
-      select version, rules, changed, created_at
-      from canvas.rulebooks
-      where owner = ${owner}
-      order by version desc
-      limit 1`;
+    const row = await database()
+      .selectFrom("canvas.rulebooks")
+      .select(["version", "rules", "changed", "created_at"])
+      .where("owner", "=", owner)
+      .orderBy("version", "desc")
+      .limit(1)
+      .executeTakeFirst();
     if (!row) return null;
     return {
       version: row.version,
@@ -30,14 +24,13 @@ export const rulebookRepository: RulebookRepository = {
   },
 
   async history(owner, limit) {
-    const rows = await db()<
-      { version: number; changed: string[]; created_at: string }[]
-    >`
-      select version, changed, created_at
-      from canvas.rulebooks
-      where owner = ${owner}
-      order by version desc
-      limit ${limit}`;
+    const rows = await database()
+      .selectFrom("canvas.rulebooks")
+      .select(["version", "changed", "created_at"])
+      .where("owner", "=", owner)
+      .orderBy("version", "desc")
+      .limit(limit)
+      .execute();
     return rows.map((row) => ({
       version: row.version,
       changed: row.changed,
@@ -46,19 +39,31 @@ export const rulebookRepository: RulebookRepository = {
   },
 
   async save(caller, rulebook, changed, event) {
-    return db().begin(async (tx) => {
-      // One Version at a time per Owner, so two saves cannot take the same number.
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`canvas:rules:${caller.owner}`}, 0))`;
-      const [latest] = await tx<{ version: number }[]>`
-        select coalesce(max(version), 0)::int as version
-        from canvas.rulebooks where owner = ${caller.owner}`;
-      const version = (latest?.version ?? 0) + 1;
-      const [row] = await tx<{ created_at: string }[]>`
-        insert into canvas.rulebooks (owner, version, rules, changed)
-        values (${caller.owner}, ${version}, ${jsonb(tx, rulebook)}, ${changed})
-        returning created_at`;
-      await trailIn(tx, caller, event(version));
-      return { version, rulebook, changed, savedAt: iso(row.created_at) };
-    });
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        // One Version at a time per Owner, so two saves cannot take the same number.
+        await sql`select pg_advisory_xact_lock(hashtextextended(${`canvas:rules:${caller.owner}`}, 0))`.execute(
+          tx,
+        );
+        const latest = await tx
+          .selectFrom("canvas.rulebooks")
+          .select(sql<number>`coalesce(max(version), 0)::int`.as("version"))
+          .where("owner", "=", caller.owner)
+          .executeTakeFirst();
+        const version = (latest?.version ?? 0) + 1;
+        const row = await tx
+          .insertInto("canvas.rulebooks")
+          .values({
+            owner: caller.owner,
+            version,
+            rules: jsonb(rulebook),
+            changed,
+          })
+          .returning("created_at")
+          .executeTakeFirstOrThrow();
+        await trailIn(tx, caller, event(version));
+        return { version, rulebook, changed, savedAt: iso(row.created_at) };
+      });
   },
 };

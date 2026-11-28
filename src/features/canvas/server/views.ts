@@ -1,5 +1,7 @@
 import "server-only";
-import { type Db, db, jsonb } from "@/server/postgres";
+import type { UpdateObject } from "kysely";
+import { type DB, database, jsonb, type Row, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import { isUuid } from "../domain/ids";
 import type { ViewWork } from "../domain/payload";
 import type { CheckFinding } from "../domain/rules";
@@ -8,53 +10,40 @@ import type { ParamValues, QueryResult, ViewSpec } from "../domain/view";
 import type { Guarded, StoredView, ViewRepository, ViewValues } from "./ports";
 import { iso, trailIn } from "./trail";
 
-type Row = {
-  id: string;
-  conversation_id: string | null;
-  spec: ViewSpec;
-  params: ParamValues;
-  result: QueryResult;
-  verification: Verification;
-  findings: CheckFinding[];
-  status: "verified" | "flagged";
-  rulebook_version: number;
-  work: ViewWork;
-  guarded: Guarded;
-  revision: number;
-  created_at: string;
-  updated_at: string;
-};
-
-const storedOf = (row: Row): StoredView => ({
+// Every jsonb column and the status are written only by insert and update below, from ViewValues.
+const storedOf = (row: Row<"canvas.views">): StoredView => ({
   id: row.id,
   conversationId: row.conversation_id,
   revision: row.revision,
-  spec: row.spec,
-  params: row.params,
-  result: row.result,
-  verification: row.verification,
-  findings: row.findings,
-  status: row.status,
+  spec: row.spec as ViewSpec,
+  params: row.params as ParamValues,
+  result: row.result as QueryResult,
+  verification: row.verification as Verification,
+  findings: row.findings as CheckFinding[],
+  status: row.status as ViewValues["status"],
   rulebookVersion: row.rulebook_version,
-  work: row.work,
-  guarded: row.guarded,
+  work: row.work as ViewWork,
+  guarded: row.guarded as Guarded,
   createdAt: iso(row.created_at),
   updatedAt: iso(row.updated_at),
 });
 
 /** The columns a computed View writes. */
-function valuesOf(tx: Db, values: Partial<ViewValues>) {
-  const out: Record<string, unknown> = {};
-  if (values.spec) out.spec = jsonb(tx, values.spec);
-  if (values.params) out.params = jsonb(tx, values.params);
-  if (values.result) out.result = jsonb(tx, values.result);
-  if (values.verification) out.verification = jsonb(tx, values.verification);
-  if (values.findings) out.findings = jsonb(tx, values.findings);
+function valuesOf(
+  values: Partial<ViewValues>,
+): UpdateObject<DB, "canvas.views"> {
+  const out: UpdateObject<DB, "canvas.views"> = {};
+  if (values.spec) out.spec = jsonb(values.spec as Json);
+  if (values.params) out.params = jsonb(values.params as Json);
+  if (values.result) out.result = jsonb(values.result as Json);
+  if (values.verification)
+    out.verification = jsonb(values.verification as Json);
+  if (values.findings) out.findings = jsonb(values.findings as Json);
   if (values.status) out.status = values.status;
   if (values.rulebookVersion !== undefined)
     out.rulebook_version = values.rulebookVersion;
-  if (values.work) out.work = jsonb(tx, values.work);
-  if (values.guarded) out.guarded = jsonb(tx, values.guarded);
+  if (values.work) out.work = jsonb(values.work as Json);
+  if (values.guarded) out.guarded = jsonb(values.guarded as Json);
   return out;
 }
 
@@ -62,92 +51,143 @@ function valuesOf(tx: Db, values: Partial<ViewValues>) {
 export const viewRepository: ViewRepository = {
   async get(owner, id) {
     if (!isUuid(id)) return null;
-    const sql = db();
-    const [row] = await sql<Row[]>`
-      select * from canvas.views
-      where id = ${id} and owner = ${owner} and deleted_at is null`;
+    const row = await database()
+      .selectFrom("canvas.views")
+      .selectAll()
+      .where("id", "=", id)
+      .where("owner", "=", owner)
+      .where("deleted_at", "is", null)
+      .executeTakeFirst();
     return row ? storedOf(row) : null;
   },
 
   async list(owner, conversationId, limit) {
     // A Conversation named by something that is not an id holds nothing.
     if (conversationId !== undefined && !isUuid(conversationId)) return [];
-    const sql = db();
     const rows = conversationId
-      ? await sql<Row[]>`
-          select v.* from canvas.views v
-          join canvas.conversations c
-            on c.id = v.conversation_id and c.owner = ${owner} and c.deleted_at is null
-          where v.owner = ${owner} and v.conversation_id = ${conversationId}
-            and v.deleted_at is null
-          order by v.created_at
-          limit ${limit}`
-      : await sql<Row[]>`
-          select * from canvas.views
-          where owner = ${owner} and deleted_at is null
-          order by created_at desc
-          limit ${limit}`;
+      ? await database()
+          .selectFrom("canvas.views as v")
+          .innerJoin("canvas.conversations as c", (join) =>
+            join
+              .onRef("c.id", "=", "v.conversation_id")
+              .on("c.owner", "=", owner)
+              .on("c.deleted_at", "is", null),
+          )
+          .selectAll("v")
+          .where("v.owner", "=", owner)
+          .where("v.conversation_id", "=", conversationId)
+          .where("v.deleted_at", "is", null)
+          .orderBy("v.created_at")
+          .limit(limit)
+          .execute()
+      : await database()
+          .selectFrom("canvas.views")
+          .selectAll()
+          .where("owner", "=", owner)
+          .where("deleted_at", "is", null)
+          .orderBy("created_at", "desc")
+          .limit(limit)
+          .execute();
     return rows.map(storedOf);
   },
 
   async countInConversation(owner, conversationId) {
     if (!isUuid(conversationId)) return 0;
-    const [row] = await db()<{ n: number }[]>`
-      select count(*)::int as n from canvas.views
-      where owner = ${owner} and conversation_id = ${conversationId}
-        and deleted_at is null`;
+    const row = await database()
+      .selectFrom("canvas.views")
+      .select(sql<number>`count(*)::int`.as("n"))
+      .where("owner", "=", owner)
+      .where("conversation_id", "=", conversationId)
+      .where("deleted_at", "is", null)
+      .executeTakeFirst();
     return row?.n ?? 0;
   },
 
   async neighbours(owner, view, limit) {
-    const sql = db();
-    const rows = await sql<Row[]>`
-      select v.* from canvas.views v
-      where v.owner = ${owner} and v.id <> ${view.id} and v.deleted_at is null
-        and (
-          (v.conversation_id is not null and v.conversation_id = ${view.conversationId}
-            and exists (
-              select 1 from canvas.conversations c
-              where c.id = v.conversation_id and c.deleted_at is null))
-          or exists (
-            select 1 from canvas.board_items a
-            join canvas.board_items b on b.board_id = a.board_id
-            where a.view_id = ${view.id} and b.view_id = v.id
-          )
-        )
-      order by v.created_at
-      limit ${limit}`;
+    const rows = await database()
+      .selectFrom("canvas.views as v")
+      .selectAll("v")
+      .where("v.owner", "=", owner)
+      .where("v.id", "<>", view.id)
+      .where("v.deleted_at", "is", null)
+      .where((eb) =>
+        eb.or([
+          eb.and([
+            eb("v.conversation_id", "is not", null),
+            // Sent as a parameter, so a null matches nothing, as before.
+            eb("v.conversation_id", "=", view.conversationId),
+            eb.exists(
+              eb
+                .selectFrom("canvas.conversations as c")
+                .select(sql<number>`1`.as("one"))
+                .whereRef("c.id", "=", "v.conversation_id")
+                .where("c.deleted_at", "is", null),
+            ),
+          ]),
+          eb.exists(
+            eb
+              .selectFrom("canvas.board_items as a")
+              .innerJoin("canvas.board_items as b", "b.board_id", "a.board_id")
+              .select(sql<number>`1`.as("one"))
+              .where("a.view_id", "=", view.id)
+              .whereRef("b.view_id", "=", "v.id"),
+          ),
+        ]),
+      )
+      .orderBy("v.created_at")
+      .limit(limit)
+      .execute();
     return rows.map(storedOf);
   },
 
   async insert(caller, values, event) {
-    return db().begin(async (tx) => {
-      const row = {
-        owner: caller.owner,
-        conversation_id: isUuid(caller.conversationId)
-          ? caller.conversationId
-          : null,
-        ...valuesOf(tx, values),
-      };
-      const [saved] = await tx<Row[]>`
-        insert into canvas.views ${tx(row)}
-        returning *`;
-      await trailIn(tx, caller, event(saved.id));
-      return storedOf(saved);
-    });
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        const saved = await tx
+          .insertInto("canvas.views")
+          .values({
+            owner: caller.owner,
+            conversation_id: isUuid(caller.conversationId)
+              ? caller.conversationId
+              : null,
+            spec: jsonb(values.spec as Json),
+            params: jsonb(values.params as Json),
+            result: jsonb(values.result as Json),
+            verification: jsonb(values.verification as Json),
+            findings: jsonb(values.findings as Json),
+            status: values.status,
+            rulebook_version: values.rulebookVersion,
+            work: jsonb(values.work as Json),
+            guarded: jsonb(values.guarded as Json),
+          })
+          .returningAll()
+          .executeTakeFirstOrThrow();
+        await trailIn(tx, caller, event(saved.id));
+        return storedOf(saved);
+      });
   },
 
   async update(caller, id, values, event) {
     if (!isUuid(id)) return null;
-    return db().begin(async (tx) => {
-      const [saved] = await tx<Row[]>`
-        update canvas.views set ${tx(valuesOf(tx, values))},
-          revision = revision + 1, updated_at = now()
-        where id = ${id} and owner = ${caller.owner} and deleted_at is null
-        returning *`;
-      if (!saved) return null;
-      await trailIn(tx, caller, event);
-      return storedOf(saved);
-    });
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        const saved = await tx
+          .updateTable("canvas.views")
+          .set((eb) => ({
+            ...valuesOf(values),
+            revision: eb("revision", "+", 1),
+            updated_at: sql<string>`now()`,
+          }))
+          .where("id", "=", id)
+          .where("owner", "=", caller.owner)
+          .where("deleted_at", "is", null)
+          .returningAll()
+          .executeTakeFirst();
+        if (!saved) return null;
+        await trailIn(tx, caller, event);
+        return storedOf(saved);
+      });
   },
 };
