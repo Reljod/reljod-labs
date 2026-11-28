@@ -28,6 +28,3 @@ src/features/bank/server/services/staff.ts
 src/features/bank/server/sessions.ts
 src/features/bank/server/staff.ts
 src/features/bank/server/workflows.ts
-src/features/client-manager/server/caps.ts
-src/features/client-manager/server/db.ts
-src/features/client-manager/server/repository.ts

@@ -28,6 +28,7 @@ import type {
   Painter,
   PersonaWriter,
 } from "../ports";
+import { epochMs } from "../time";
 
 export type BuildWorkPorts = {
   store: BuildGraphStore;
@@ -491,7 +492,7 @@ export function createBuildWork(ports: BuildWorkPorts): BuildWork {
         rounds,
         costUsd: spend.cost,
         tokens: spend.tokens,
-        ms: build ? now() - build.created_at.getTime() : 0,
+        ms: build ? now() - epochMs(build.created_at) : 0,
       };
       await Promise.all([
         store.updateBuild(input.buildId, { status: "completed", stats }),

@@ -1,7 +1,7 @@
 import "server-only";
+import { database, sql } from "@/db";
 import { LimitError } from "@/platform/errors";
 import { refusalFor } from "../domain/limits";
-import { sql } from "./db";
 import type { Caps } from "./ports";
 import { usageFor } from "./repository";
 
@@ -14,24 +14,32 @@ import { usageFor } from "./repository";
 export const pgCaps: Caps = {
   async check(visitor, kind, owner) {
     if (visitor.trusted) return;
-    const usage = await usageFor(sql(), { visitorHash: visitor.hash, owner });
+    const usage = await usageFor(database(), {
+      visitorHash: visitor.hash,
+      owner,
+    });
     const refusal = refusalFor(kind, usage);
     if (refusal) throw new LimitError(refusal);
   },
 
   async take(visitor, owner, kind, hold) {
-    if (visitor.trusted) return hold(sql());
+    if (visitor.trusted) return hold(database());
     const global = kind === "build" ? "build" : "ask";
     // Always in this order (visitor, Owner, global), so two takes never deadlock.
-    return (await sql().begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`cm:visitor:${visitor.hash}`}, 0))`;
-      if (owner)
-        await tx`select pg_advisory_xact_lock(hashtextextended(${`cm:owner:${owner}`}, 0))`;
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`cm:all:${global}`}, 0))`;
-      const usage = await usageFor(tx, { visitorHash: visitor.hash, owner });
-      const refusal = refusalFor(kind, usage);
-      if (refusal) throw new LimitError(refusal);
-      return hold(tx);
-    })) as Awaited<ReturnType<typeof hold>>;
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        const lock = (key: string) =>
+          sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(
+            tx,
+          );
+        await lock(`cm:visitor:${visitor.hash}`);
+        if (owner) await lock(`cm:owner:${owner}`);
+        await lock(`cm:all:${global}`);
+        const usage = await usageFor(tx, { visitorHash: visitor.hash, owner });
+        const refusal = refusalFor(kind, usage);
+        if (refusal) throw new LimitError(refusal);
+        return hold(tx);
+      });
   },
 };

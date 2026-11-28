@@ -55,8 +55,11 @@ function clientRow(over: Partial<ClientRow> = {}): ClientRow {
     portrait_path: null,
     portrait_source: null,
     visitor_hash: "v",
-    created_at: new Date(),
-    updated_at: new Date(),
+    session_id: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+    deleted_at: null,
     ...over,
   };
 }
@@ -71,7 +74,7 @@ function buildRow(over: Partial<BuildRow> = {}): BuildRow {
     stats: null,
     error: null,
     visitor_hash: "v",
-    created_at: new Date(),
+    created_at: new Date().toISOString(),
     finished_at: null,
     ...over,
   };
@@ -311,8 +314,8 @@ describe("caps come before the paid step", () => {
       owner: ME,
       client_id: null,
       title: "New chat",
-      created_at: new Date(),
-      updated_at: new Date(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
     };
     const desk: Desk = {
       // biome-ignore lint/correctness/useYield: answers at once
@@ -448,7 +451,7 @@ function threadStore(
         traversal: null,
         proposal,
         build_id: null,
-        created_at: new Date(),
+        created_at: new Date().toISOString(),
       },
     decide: vi.fn(async () => {
       if (!open) return false;
@@ -465,8 +468,8 @@ describe("Threads reach only their Owner", () => {
     owner: ME,
     client_id: null,
     title: "Chat",
-    created_at: new Date(),
-    updated_at: new Date(),
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
   };
   const proposal: Proposal = {
     clientId: CLIENT,

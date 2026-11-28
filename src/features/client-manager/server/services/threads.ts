@@ -31,6 +31,7 @@ import type {
   Turn,
 } from "../ports";
 import type { ThreadMessageRow, ThreadRow } from "../repository";
+import { iso } from "../time";
 import type { BuildService } from "./builds";
 
 export type ThreadPorts = {
@@ -97,7 +98,7 @@ export function summaryOf(
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 90),
-    updatedAt: row.updated_at.toISOString(),
+    updatedAt: iso(row.updated_at),
   };
 }
 
@@ -112,7 +113,7 @@ function messageOf(row: ThreadMessageRow): ThreadMessage {
     proposal: (row.proposal as Proposal | null) ?? null,
     buildId: row.build_id,
     clientId: row.client_id,
-    createdAt: row.created_at.toISOString(),
+    createdAt: iso(row.created_at),
   };
 }
 
@@ -261,7 +262,7 @@ export function createThreadService(ports: ThreadPorts): ThreadService {
           thread: summaryOf({
             ...thread,
             title,
-            updated_at: new Date(ports.now()),
+            updated_at: new Date(ports.now()).toISOString(),
             client_name:
               catalogRows.find((row) => row.id === thread.client_id)?.name ??
               null,
