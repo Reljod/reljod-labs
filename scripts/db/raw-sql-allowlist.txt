@@ -4,12 +4,6 @@
 # list only shrinks: port a file to the typed client (database() from "@/db",
 # docs/engineering/database.md) and delete its line. Do not add lines.
 
-e2e/access.spec.ts
-e2e/casework.spec.ts
-e2e/global-teardown.ts
-e2e/name-extraction.spec.ts
-e2e/process-transfer.spec.ts
-scripts/seed-casework.mts
 src/features/bank/core/audit.ts
 src/features/bank/core/bank.db.test.ts
 src/features/bank/core/bank.smoke.test.ts

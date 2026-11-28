@@ -11,7 +11,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createClient } from "@supabase/supabase-js";
-import postgres from "postgres";
+// Node runs this file as is, so the import names the `.ts` file; tsc only checks it.
+// @ts-expect-error TS5097: an import ending in .ts needs allowImportingTsExtensions.
+import { connect, type Json, jsonb } from "../src/db/connect.ts";
 
 const ROOT = join(import.meta.dirname, "../fixtures/casework");
 const OUT = join(ROOT, "out");
@@ -53,13 +55,8 @@ if (!url || !key || !databaseUrl)
 const storage = createClient(url, key, {
   auth: { persistSession: false },
 }).storage;
-// Supavisor (the transaction pooler): no prepared statements, one query at a time.
-const sql = postgres(databaseUrl, {
-  prepare: false,
-  max_pipeline: 1,
-  max: 1,
-  onnotice: () => {},
-});
+// The app's pool settings (Supavisor, the transaction pooler), one connection.
+const db = connect(databaseUrl);
 
 const manifest: { cases: ManifestCase[] } = JSON.parse(
   readFileSync(join(OUT, "manifest.json"), "utf8"),
@@ -115,23 +112,34 @@ for (const [position, item] of ordered.entries()) {
   const folder = join(OUT, item.scenario, item.slug);
   const prefix = `cabinet/${item.scenario}/${item.slug}`;
 
-  await sql`
-    insert into casework.case_files
-      (slug, scenario, title, summary, as_of, expected, split, position)
-    values (
-      ${item.slug}, ${item.scenario}, ${item.title}, ${item.summary},
-      ${item.asOf}, ${sql.json(item.expected as never)},
-      ${splits[item.slug] ?? "train"}, ${position}
+  await db
+    .insertInto("casework.case_files")
+    .values({
+      slug: item.slug,
+      scenario: item.scenario,
+      title: item.title,
+      summary: item.summary,
+      as_of: item.asOf,
+      expected: jsonb(item.expected as Json),
+      split: splits[item.slug] ?? "train",
+      position,
+    })
+    .onConflict((conflict) =>
+      conflict.column("slug").doUpdateSet((eb) => ({
+        scenario: eb.ref("excluded.scenario"),
+        title: eb.ref("excluded.title"),
+        summary: eb.ref("excluded.summary"),
+        as_of: eb.ref("excluded.as_of"),
+        expected: eb.ref("excluded.expected"),
+        split: eb.ref("excluded.split"),
+        position: eb.ref("excluded.position"),
+      })),
     )
-    on conflict (slug) do update set
-      scenario = excluded.scenario,
-      title = excluded.title,
-      summary = excluded.summary,
-      as_of = excluded.as_of,
-      expected = excluded.expected,
-      split = excluded.split,
-      position = excluded.position`;
-  await sql`delete from casework.documents where case_file_slug = ${item.slug}`;
+    .execute();
+  await db
+    .deleteFrom("casework.documents")
+    .where("case_file_slug", "=", item.slug)
+    .execute();
 
   const files = [
     ...new Set(
@@ -144,20 +152,22 @@ for (const [position, item] of ordered.entries()) {
 
   // One statement, as before: a Case file's Documents land together or not at all.
   if (item.documents.length > 0)
-    await sql`
-    insert into casework.documents ${sql(
-      item.documents.map((document) => ({
-        case_file_slug: item.slug,
-        name: document.name,
-        media_type: document.mediaType,
-        source_format: document.sourceFormat,
-        storage_path: `${prefix}/${safe(document.file)}`,
-        page_paths: document.pages.map((page) => `${prefix}/${safe(page)}`),
-        size_bytes: readFileSync(join(folder, document.file)).byteLength,
-        label_kind: document.kind,
-        label: sql.json(document.label as never),
-      })),
-    )}`;
+    await db
+      .insertInto("casework.documents")
+      .values(
+        item.documents.map((document) => ({
+          case_file_slug: item.slug,
+          name: document.name,
+          media_type: document.mediaType,
+          source_format: document.sourceFormat,
+          storage_path: `${prefix}/${safe(document.file)}`,
+          page_paths: document.pages.map((page) => `${prefix}/${safe(page)}`),
+          size_bytes: readFileSync(join(folder, document.file)).byteLength,
+          label_kind: document.kind,
+          label: jsonb(document.label as Json),
+        })),
+      )
+      .execute();
   documents += item.documents.length;
   console.log(
     `✓ ${item.scenario}/${item.slug} (${item.documents.length}, ${splits[item.slug]})`,
@@ -165,13 +175,18 @@ for (const [position, item] of ordered.entries()) {
 }
 
 // Case files no longer in the manifest.
-const existing = await sql<{ slug: string }[]>`
-  select slug from casework.case_files`;
+const existing = await db
+  .selectFrom("casework.case_files")
+  .select("slug")
+  .execute();
 const stale = existing
   .map((row) => row.slug)
   .filter((slug) => !manifest.cases.some((item) => item.slug === slug));
 if (stale.length > 0)
-  await sql`delete from casework.case_files where slug = any(${stale}::text[])`;
+  await db
+    .deleteFrom("casework.case_files")
+    .where("slug", "in", stale)
+    .execute();
 
 console.log(`${ordered.length} case files, ${documents} documents seeded`);
-await sql.end();
+await db.destroy();

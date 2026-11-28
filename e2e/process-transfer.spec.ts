@@ -5,7 +5,7 @@ import {
   type Page,
   test,
 } from "@playwright/test";
-import postgres from "postgres";
+import { connect } from "../src/db/connect";
 
 /*
  * Handover on its REST routes, stubbed (the e2e default): the Runs the suite
@@ -24,28 +24,32 @@ test.setTimeout(240_000);
 const API = "/api/process-transfer";
 const SAMPLE = "Month-end contribution reconciliation";
 
-const sql = postgres(process.env.DATABASE_URL ?? "", {
-  prepare: false,
-  max_pipeline: 1,
-  max: 1,
-  connect_timeout: 15,
-  onnotice: () => {},
-});
+const db = connect(process.env.DATABASE_URL ?? "");
 
 /** Another Owner, whose Run the suite must not reach by id. */
 const OTHER_OWNER = `host:${randomUUID()}`;
 
 async function clean() {
   // Model calls cascade from their Run; the Audit trail refuses only updates.
-  await sql`delete from process_transfer.runs where owner = 'e2e' or owner = ${OTHER_OWNER}`;
-  await sql`delete from process_transfer.audit_events where owner = 'e2e' or owner = ${OTHER_OWNER}`;
-  await sql`delete from process_transfer.settings where owner = 'e2e'`;
+  const owners = ["e2e", OTHER_OWNER];
+  await db
+    .deleteFrom("process_transfer.runs")
+    .where("owner", "in", owners)
+    .execute();
+  await db
+    .deleteFrom("process_transfer.audit_events")
+    .where("owner", "in", owners)
+    .execute();
+  await db
+    .deleteFrom("process_transfer.settings")
+    .where("owner", "=", "e2e")
+    .execute();
 }
 
 test.beforeAll(clean);
 test.afterAll(async () => {
   if (process.env.E2E_KEEP_RUNS !== "1") await clean();
-  await sql.end();
+  await db.destroy();
 });
 
 type RunView = {
@@ -162,11 +166,19 @@ test("a Rule saved after the Run is applied by its Redo, and holds the Deck", as
 test("another Owner's Run is not found, on every route that takes its id", async ({
   request,
 }) => {
-  const [other] = await sql<{ id: string }[]>`
-    insert into process_transfer.runs (owner, visitor_hash, source_kind, sample_slug, title, status, workflow_run_id)
-    values (${OTHER_OWNER}, 'e2e-other', 'sample', 'contribution-reconciliation', 'Not yours', 'running', 'wf-not-yours')
-    returning id`;
-  const id = other.id;
+  const { id } = await db
+    .insertInto("process_transfer.runs")
+    .values({
+      owner: OTHER_OWNER,
+      visitor_hash: "e2e-other",
+      source_kind: "sample",
+      sample_slug: "contribution-reconciliation",
+      title: "Not yours",
+      status: "running",
+      workflow_run_id: "wf-not-yours",
+    })
+    .returning("id")
+    .executeTakeFirstOrThrow();
 
   expect((await request.get(`${API}/runs/${id}`)).status()).toBe(404);
   expect((await request.get(`${API}/runs/${id}/events`)).status()).toBe(404);
@@ -183,7 +195,10 @@ test("another Owner's Run is not found, on every route that takes its id", async
   expect((await request.get(`${API}/runs/not-a-run`)).status()).toBe(404);
 
   // Untouched: still running, under its own Owner.
-  const [after] = await sql<{ status: string }[]>`
-    select status from process_transfer.runs where id = ${id}`;
+  const after = await db
+    .selectFrom("process_transfer.runs")
+    .select("status")
+    .where("id", "=", id)
+    .executeTakeFirstOrThrow();
   expect(after.status).toBe("running");
 });

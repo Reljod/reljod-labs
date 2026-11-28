@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { connect } from "../src/db/connect";
 
 /**
  * Deletes everything the suite created: Pre-screen runs (documents, spans and
@@ -10,36 +10,42 @@ import postgres from "postgres";
 export default async function globalTeardown() {
   const url = process.env.DATABASE_URL;
   if (!url || process.env.E2E_KEEP_RUNS === "1") return;
-  // Set up for Supabase's transaction pooler, as `src/server/postgres.ts` is.
-  const sql = postgres(url, {
-    prepare: false,
-    max_pipeline: 1,
-    max: 1,
-    connect_timeout: 15,
-    onnotice: () => {},
-  });
+  // The app's pool settings (Supabase's transaction pooler), one connection.
+  const db = connect(url);
   try {
     await deleteOrThrow(
       "prescreen_runs",
-      sql`delete from document_compliance.prescreen_runs where visitor_hash = 'e2e'`,
+      db
+        .deleteFrom("document_compliance.prescreen_runs")
+        .where("visitor_hash", "=", "e2e")
+        .execute(),
     );
     await deleteOrThrow(
       "ask_sessions",
-      sql`delete from ledger.ask_sessions where visitor_hash = 'e2e'`,
+      db
+        .deleteFrom("ledger.ask_sessions")
+        .where("visitor_hash", "=", "e2e")
+        .execute(),
     );
     // The e2e Owner's Rule edits and Audit trail, so every run starts at the
     // Default Rules. Deleting the trail row takes its append-only events by
     // cascade (ADR 0019).
     await deleteOrThrow(
       "rule_versions",
-      sql`delete from document_compliance.rule_versions where owner = 'e2e'`,
+      db
+        .deleteFrom("document_compliance.rule_versions")
+        .where("owner", "=", "e2e")
+        .execute(),
     );
     await deleteOrThrow(
       "audit_trails",
-      sql`delete from document_compliance.audit_trails where owner = 'e2e'`,
+      db
+        .deleteFrom("document_compliance.audit_trails")
+        .where("owner", "=", "e2e")
+        .execute(),
     );
   } finally {
-    await sql.end();
+    await db.destroy();
   }
 }
 
