@@ -1,8 +1,8 @@
 import "server-only";
+import { database, sql } from "@/db";
 import { LimitError } from "@/platform/errors";
 import { type Cap, capLock, pgRateLimiter } from "@/platform/rate/limiter";
 import { LIMITS, voiceRefusal } from "../domain/limits";
-import { sql } from "./db";
 import type { SwitchboardRate } from "./ports";
 
 const callRefusal = `That's ${LIMITS.callsPerHour} Calls this hour. Try again soon.`;
@@ -48,34 +48,65 @@ export const switchboardRate: SwitchboardRate = {
 
   async takeVoiceCall({ owner, visitor }) {
     if (visitor.trusted) return;
-    const refusal = await sql().begin(async (tx) => {
-      // The very lock the shared limiter takes for a text Call's `call` cap,
-      // so the two never both take the visitor's last Call place.
-      await tx`select pg_advisory_xact_lock(hashtextextended(${capLock("switchboard", "call", visitor, callCaps)}, 0))`;
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`swb:owner:${owner}:voice`}, 0))`;
-      await tx`select pg_advisory_xact_lock(hashtextextended(${"swb:all:voice"}, 0))`;
-      const [use] = await tx<
-        { visitorHour: number; ownerToday: number; everyoneToday: number }[]
-      >`
-        select
-          (select count(*)::int from switchboard.rate_hits
-            where visitor_hash = ${visitor.hash} and kind = 'call'
-              and created_at > now() - interval '1 hour') as "visitorHour",
-          (select count(*)::int from switchboard.rate_hits
-            where owner = ${owner} and kind = 'voice'
-              and created_at > now() - interval '1 day') as "ownerToday",
-          (select count(*)::int from switchboard.rate_hits
-            where kind = 'voice'
-              and created_at > now() - interval '1 day') as "everyoneToday"`;
-      const used = use ?? { visitorHour: 0, ownerToday: 0, everyoneToday: 0 };
-      if (used.visitorHour >= LIMITS.callsPerHour) return callRefusal;
-      const voice = voiceRefusal(used);
-      if (voice) return voice;
-      await tx`
-        insert into switchboard.rate_hits (owner, visitor_hash, kind)
-        values (${owner}, ${visitor.hash}, 'call'), (${owner}, ${visitor.hash}, 'voice')`;
-      return null;
-    });
+    const refusal = await database()
+      .transaction()
+      .execute(async (tx) => {
+        const lock = (key: string) =>
+          sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(
+            tx,
+          );
+        // The very lock the shared limiter takes for a text Call's `call` cap,
+        // so the two never both take the visitor's last Call place.
+        await lock(capLock("switchboard", "call", visitor, callCaps));
+        await lock(`swb:owner:${owner}:voice`);
+        await lock("swb:all:voice");
+        const hits = () =>
+          tx
+            .selectFrom("switchboard.rate_hits")
+            .select((eb) =>
+              eb.cast<number>(eb.fn.countAll(), "integer").as("n"),
+            );
+        const hourAgo = sql<string>`now() - interval '1 hour'`;
+        const dayAgo = sql<string>`now() - interval '1 day'`;
+        const use = await tx
+          .selectNoFrom([
+            hits()
+              .where("visitor_hash", "=", visitor.hash)
+              .where("kind", "=", "call")
+              .where("created_at", ">", hourAgo)
+              .$asScalar()
+              .as("visitorHour"),
+            hits()
+              .where("owner", "=", owner)
+              .where("kind", "=", "voice")
+              .where("created_at", ">", dayAgo)
+              .$asScalar()
+              .as("ownerToday"),
+            hits()
+              .where("kind", "=", "voice")
+              .where("created_at", ">", dayAgo)
+              .$asScalar()
+              .as("everyoneToday"),
+          ])
+          .executeTakeFirst();
+        // Counts are never null; a scalar subquery is typed as if it could be.
+        const used = {
+          visitorHour: use?.visitorHour ?? 0,
+          ownerToday: use?.ownerToday ?? 0,
+          everyoneToday: use?.everyoneToday ?? 0,
+        };
+        if (used.visitorHour >= LIMITS.callsPerHour) return callRefusal;
+        const voice = voiceRefusal(used);
+        if (voice) return voice;
+        await tx
+          .insertInto("switchboard.rate_hits")
+          .values([
+            { owner, visitor_hash: visitor.hash, kind: "call" },
+            { owner, visitor_hash: visitor.hash, kind: "voice" },
+          ])
+          .execute();
+        return null;
+      });
     if (refusal) throw new LimitError(refusal);
   },
 

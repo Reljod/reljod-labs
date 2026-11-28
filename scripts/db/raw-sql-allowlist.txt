@@ -31,11 +31,3 @@ src/features/bank/server/workflows.ts
 src/features/client-manager/server/caps.ts
 src/features/client-manager/server/db.ts
 src/features/client-manager/server/repository.ts
-src/features/switchboard/server/calls.ts
-src/features/switchboard/server/caps.ts
-src/features/switchboard/server/container.ts
-src/features/switchboard/server/db.ts
-src/features/switchboard/server/rules.ts
-src/features/switchboard/server/services/calls.ts
-src/features/switchboard/server/store.ts
-src/features/switchboard/server/wrapup-store.ts

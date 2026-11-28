@@ -22,11 +22,11 @@ import {
   type TurnStreamPart,
 } from "../../domain/contract";
 import { detectLanguage } from "../../domain/hearing";
+import { isUuid } from "../../domain/ids";
 import { LIMITS } from "../../domain/limits";
 import { DEFAULT_REALTIME_MODEL, realtimeModel } from "../../domain/models";
 import { sampleCaller } from "../../domain/samples";
 import { normalizeReference } from "../../domain/world";
-import { isUuid } from "../db";
 import type {
   AgentPart,
   Caller,

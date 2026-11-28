@@ -1,4 +1,5 @@
 import "server-only";
+import { type Database, database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { InvalidError, NotFoundError } from "@/platform/errors";
 import {
@@ -13,6 +14,7 @@ import type {
   ReportedEvent,
 } from "../domain/contract";
 import { detectLanguage } from "../domain/hearing";
+import { isUuid } from "../domain/ids";
 import { LIMITS } from "../domain/limits";
 import { addUsage, realtimeCost } from "../domain/models";
 import { num, ruleOf } from "../domain/rules";
@@ -21,15 +23,18 @@ import {
   disruptionForIssue,
   normalizeReference,
 } from "../domain/world";
-import { type Db, isUuid, jsonb, sql } from "./db";
 import type { NewCall, ReportOutcome, ToolInput, ToolOutcome } from "./ports";
 import {
+  asCallRow,
   type CallRow,
   callEvents,
   callRow,
   emit,
+  iso,
+  json,
   listRecords,
   liveCallRows,
+  lockWorkspace,
   rulebookOf,
   toCall,
   writeRecords,
@@ -43,22 +48,45 @@ import {
  * (`services/calls.ts`); only the pure `runBackOfficeTool` refuses a tool.
  */
 
-const secondsSince = (from: Date) =>
-  Math.max(0, Math.round((Date.now() - from.getTime()) / 1000));
+const transaction = <T>(work: (tx: Database) => Promise<T>) =>
+  database().transaction().execute(work);
+
+/** How many Events a Call has: the per-Call cap's count. */
+async function eventCount(tx: Database, owner: Owner, callId: string) {
+  const { count } = await tx
+    .selectFrom("switchboard.events")
+    .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("count"))
+    .where("owner", "=", owner)
+    .where("call_id", "=", callId)
+    .executeTakeFirstOrThrow();
+  return count;
+}
+
+/** A timestamp the typed client read, as epoch milliseconds. */
+const ms = (at: string) => new Date(at).getTime();
+
+const secondsSince = (from: string) =>
+  Math.max(0, Math.round((Date.now() - ms(from)) / 1000));
 
 /** Ends a live Call inside the transaction that holds its row. */
 async function finish(
-  tx: Db,
+  tx: Database,
   row: CallRow,
   status: Exclude<CallStatus, "live">,
   by: "caller" | "agent" | "server" | "client",
   reason: string,
 ) {
   const seconds = secondsSince(row.started_at);
-  await tx`
-    update switchboard.calls
-    set status = ${status}, end_reason = ${reason.slice(0, 200)}, ended_at = now()
-    where id = ${row.id} and status = 'live'`;
+  await tx
+    .updateTable("switchboard.calls")
+    .set({
+      status,
+      end_reason: reason.slice(0, 200),
+      ended_at: sql<string>`now()`,
+    })
+    .where("id", "=", row.id)
+    .where("status", "=", "live")
+    .execute();
   if (status === "cut_off")
     await emit(tx, row.owner, row.id, "system", "call.cut_off", {
       reason,
@@ -73,14 +101,14 @@ async function finish(
 }
 
 const pastGrace = (row: CallRow) =>
-  Date.now() > row.deadline_at.getTime() + LIMITS.cutOffGraceSeconds * 1000;
+  Date.now() > ms(row.deadline_at) + LIMITS.cutOffGraceSeconds * 1000;
 
 /**
  * The live Call, locked, or the reason there is none. A Call past its
  * deadline and grace is cut off here, whoever touches it first: the
  * Workflow's timer does the same when nobody does.
  */
-async function liveCall(tx: Db, owner: Owner, callId: string) {
+async function liveCall(tx: Database, owner: Owner, callId: string) {
   if (!isUuid(callId)) throw new NotFoundError("No such Call.");
   const row = await callRow(owner, callId, tx, true);
   if (!row) throw new NotFoundError("No such Call.");
@@ -107,8 +135,8 @@ export async function openCall(
   input: NewCall,
 ): Promise<{ call: CallView; replaced: string[] }> {
   const replaced: string[] = [];
-  const row = await sql().begin(async (tx) => {
-    await tx`select 1 from switchboard.workspaces where owner = ${input.owner} for update`;
+  const row = await transaction(async (tx) => {
+    await lockWorkspace(tx, input.owner);
     for (const old of await liveCallRows(input.owner, tx)) {
       await finish(
         tx,
@@ -151,16 +179,23 @@ export async function openCall(
       LIMITS.callSeconds,
       length.enabled ? num(length, "maxMinutes") * 60 : LIMITS.callSeconds,
     );
-    const [created] = await tx<CallRow[]>`
-      insert into switchboard.calls
-        (owner, line, origin, model, scenario, rulebook, state, consent_audio, deadline_at)
-      values (
-        ${input.owner}, ${input.line}, ${input.origin}, ${input.model},
-        ${jsonb(tx, input.scenario)}, ${jsonb(tx, rulebook)}, ${jsonb(tx, NEW_CALL_STATE)},
-        ${input.line === "voice" && input.consentAudio},
-        now() + make_interval(secs => ${seconds})
-      )
-      returning *`;
+    const created = asCallRow(
+      await tx
+        .insertInto("switchboard.calls")
+        .values({
+          owner: input.owner,
+          line: input.line,
+          origin: input.origin,
+          model: input.model,
+          scenario: json(input.scenario),
+          rulebook: json(rulebook),
+          state: json(NEW_CALL_STATE),
+          consent_audio: input.line === "voice" && input.consentAudio,
+          deadline_at: sql<string>`now() + make_interval(secs => ${seconds})`,
+        })
+        .returningAll()
+        .executeTakeFirstOrThrow(),
+    );
     await emit(tx, input.owner, created.id, "system", "call.started", {
       line: input.line,
       origin: input.origin,
@@ -171,7 +206,7 @@ export async function openCall(
         version: rule.version,
         enabled: rule.enabled,
       })),
-      deadlineAt: created.deadline_at.toISOString(),
+      deadlineAt: iso(created.deadline_at),
       consentAudio: created.consent_audio,
     });
     return created;
@@ -180,14 +215,16 @@ export async function openCall(
 }
 
 export async function attachRun(callId: string, runId: string) {
-  await sql()`
-    update switchboard.calls set workflow_run_id = ${runId}
-    where id = ${callId}`;
+  await database()
+    .updateTable("switchboard.calls")
+    .set({ workflow_run_id: runId })
+    .where("id", "=", callId)
+    .execute();
 }
 
 /** A Call that cannot run (no Workflow) is marked failed, never left live. */
 export async function failCall(owner: Owner, callId: string, reason: string) {
-  await sql().begin(async (tx) => {
+  await transaction(async (tx) => {
     const locked = await callRow(owner, callId, tx, true);
     if (locked?.status === "live")
       await finish(tx, locked, "failed", "server", reason);
@@ -201,7 +238,7 @@ export async function endCall(
   by: "caller" | "agent" | "client",
   reason?: string,
 ): Promise<CallView> {
-  const row = await sql().begin(async (tx) => {
+  const row = await transaction(async (tx) => {
     const found = await liveCall(tx, owner, callId);
     if (found.live)
       await finish(
@@ -235,11 +272,15 @@ function heardIn(events: CallEvent[], saying: string) {
  */
 export async function toolCall(input: ToolInput): Promise<ToolOutcome> {
   const started = Date.now();
-  return sql().begin(async (tx) => {
+  return transaction(async (tx) => {
     // The Workspace first, then the Call: the one lock order everywhere
     // (`openCall`, `saveWrapup`), so two of them can never deadlock.
-    const [workspace] = await tx<{ ref_seq: number }[]>`
-      select ref_seq from switchboard.workspaces where owner = ${input.owner} for update`;
+    const workspace = await tx
+      .selectFrom("switchboard.workspaces")
+      .select("ref_seq")
+      .where("owner", "=", input.owner)
+      .forUpdate()
+      .executeTakeFirst();
     const found = await liveCall(tx, input.owner, input.callId);
     if (!found.live)
       return {
@@ -266,7 +307,7 @@ export async function toolCall(input: ToolInput): Promise<ToolOutcome> {
       heard,
       refSeq: workspace?.ref_seq ?? 0,
       now: new Date(),
-      overDeadline: Date.now() > row.deadline_at.getTime(),
+      overDeadline: Date.now() > ms(row.deadline_at),
     });
     const callId = input.toolCallId.slice(0, 80);
     const called = await emit(tx, input.owner, row.id, "agent", "tool.called", {
@@ -275,12 +316,16 @@ export async function toolCall(input: ToolInput): Promise<ToolOutcome> {
       args: input.args ?? {},
     });
     await writeRecords(tx, input.owner, row.id, result.writes);
-    await tx`
-      update switchboard.workspaces set ref_seq = ${result.refSeq}
-      where owner = ${input.owner}`;
-    await tx`
-      update switchboard.calls set state = ${jsonb(tx, result.state)}
-      where id = ${row.id}`;
+    await tx
+      .updateTable("switchboard.workspaces")
+      .set({ ref_seq: result.refSeq })
+      .where("owner", "=", input.owner)
+      .execute();
+    await tx
+      .updateTable("switchboard.calls")
+      .set({ state: json(result.state) })
+      .where("id", "=", row.id)
+      .execute();
     const done = await emit(tx, input.owner, row.id, "system", "tool.result", {
       callId,
       name: input.name.slice(0, 60),
@@ -316,14 +361,14 @@ export async function reportEvents(
   callId: string,
   parsed: ReportedEvent[],
 ): Promise<ReportOutcome> {
-  return sql().begin(async (tx) => {
+  return transaction(async (tx) => {
     const found = await liveCall(tx, owner, callId);
     const row = found.row;
     // The last words and the Session log arrive just after the end.
     const late =
       !found.live &&
       row.ended_at !== null &&
-      Date.now() - row.ended_at.getTime() < 20_000;
+      Date.now() - ms(row.ended_at) < 20_000;
     if (!found.live && !late && !("cut" in found))
       return {
         accepted: 0,
@@ -331,9 +376,7 @@ export async function reportEvents(
         costUsd: Number(row.cost_usd),
         cut: false,
       };
-    const [{ count }] = await tx<{ count: number }[]>`
-      select count(*)::int as count from switchboard.events
-      where owner = ${owner} and call_id = ${row.id}`;
+    const count = await eventCount(tx, owner, row.id);
     let room = Math.max(0, LIMITS.eventsPerCall - count);
     let usage = row.usage;
     let cost = Number(row.cost_usd);
@@ -401,10 +444,11 @@ export async function reportEvents(
           break;
       }
     }
-    await tx`
-      update switchboard.calls
-      set usage = ${jsonb(tx, usage)}, cost_usd = ${cost.toFixed(6)}
-      where id = ${row.id}`;
+    await tx
+      .updateTable("switchboard.calls")
+      .set({ usage: json(usage), cost_usd: cost.toFixed(6) })
+      .where("id", "=", row.id)
+      .execute();
     let status = row.status;
     let cut = "cut" in found;
     if (found.live && cost >= LIMITS.usdPerCall) {
@@ -432,15 +476,13 @@ export async function recordTurn(
   speaker: "caller" | "agent",
   input: string,
 ): Promise<"recorded" | "over" | "cut" | "full"> {
-  return sql().begin(async (tx) => {
+  return transaction(async (tx) => {
     const found = await liveCall(tx, owner, callId);
     if (!found.live) return "cut" in found ? "cut" : "over";
-    const [{ count }] = await tx<{ count: number }[]>`
-      select count(*)::int as count from switchboard.events
-      where owner = ${owner} and call_id = ${found.row.id}`;
+    const count = await eventCount(tx, owner, found.row.id);
     if (count >= LIMITS.eventsPerCall) return "full";
     const text = input.slice(0, LIMITS.transcriptChars);
-    const atMs = Date.now() - found.row.started_at.getTime();
+    const atMs = Date.now() - ms(found.row.started_at);
     const language = detectLanguage(text);
     if (speaker === "caller")
       await emit(tx, owner, found.row.id, "caller", "turn.caller", {
@@ -462,10 +504,13 @@ export async function recordTurn(
 
 /** Adds a text Turn's model cost to the Call; returns the Call's total. */
 export async function addCost(owner: Owner, callId: string, usd: number) {
-  const [spent] = await sql()<{ cost_usd: string }[]>`
-    update switchboard.calls set cost_usd = cost_usd + ${usd.toFixed(6)}
-    where id = ${callId} and owner = ${owner}
-    returning cost_usd`;
+  const spent = await database()
+    .updateTable("switchboard.calls")
+    .set((eb) => ({ cost_usd: eb("cost_usd", "+", usd.toFixed(6)) }))
+    .where("id", "=", callId)
+    .where("owner", "=", owner)
+    .returning("cost_usd")
+    .executeTakeFirst();
   return Number(spent?.cost_usd ?? 0);
 }
 
@@ -475,7 +520,7 @@ export async function cutOffIfLive(
   callId: string,
   reason: string,
 ) {
-  return sql().begin(async (tx) => {
+  return transaction(async (tx) => {
     const row = await callRow(owner, callId, tx, true);
     if (!row || row.status !== "live") return false;
     await finish(tx, row, "cut_off", "server", reason);
