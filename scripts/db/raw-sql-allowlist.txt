@@ -72,9 +72,6 @@ src/features/harness/server/sessions.ts
 src/features/harness/server/skills.ts
 src/features/harness/server/staff.ts
 src/features/harness/server/workspace.ts
-src/features/helio/server/rate.ts
-src/features/ledger/server/rate-limit.ts
-src/features/ledger/server/repository.ts
 src/features/loupe/server/repository.ts
 src/features/name-extraction/server/repository.ts
 src/features/operator/server/db.ts

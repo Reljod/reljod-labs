@@ -1,6 +1,6 @@
 import "server-only";
+import { database, sql } from "@/db";
 import type { Visitor } from "@/platform/request/visitor";
-import { db } from "@/server/postgres";
 import { LIMITS, type LimitHit } from "../domain/limits";
 import type { BuildRate } from "./ports";
 
@@ -17,14 +17,15 @@ async function check(
 ): Promise<LimitHit | null> {
   if (visitor.trusted) return null;
   try {
-    const [row] = await db()<{ refusal: string | null }[]>`
+    // `ledger.take_rate_hit` returns text: null, 'visitor' or 'site'.
+    const { rows } = await sql<{ refusal: string | null }>`
       select ledger.take_rate_hit(
         p_visitor_hash => ${visitor.hash}::text,
         p_per_hour => ${LIMITS.buildsPerVisitorPerHour}::integer,
         p_per_day => ${LIMITS.buildsPerDay}::integer,
         p_take => ${take}::boolean
-      ) as refusal`;
-    const refusal = row?.refusal ?? null;
+      ) as refusal`.execute(database());
+    const refusal = rows[0]?.refusal ?? null;
     // Anything it does not recognise refuses, so a surprise never spends.
     return refusal === null ? null : refusal === "site" ? "site" : "visitor";
   } catch (error) {
