@@ -2,9 +2,10 @@ import "server-only";
 import { getRun, start } from "workflow/api";
 import { HookConflictError } from "workflow/errors";
 import type { Owner } from "@/features/access/domain/owner";
+import { type BankRow, bankToday, type Json, sql } from "../core/client";
 import type { Topic } from "../core/ledger";
 import type { BankDate } from "../domain/dates";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import {
   bankClearPayment,
   bankDisburseLoan,
@@ -28,7 +29,11 @@ import {
  * reaches its Workflow; it never reaches it twice.
  */
 
-type Row = { id: number; topic: Topic; payload: Record<string, string> };
+/** A claimed message: its topic is one of `Topic`, its payload what `enqueue` wrote. */
+type Row = Pick<BankRow<"bank.outbox">, "id"> & {
+  topic: Topic;
+  payload: Record<string, string>;
+};
 
 const token = (id: number) => `bank-outbox:${id}`;
 
@@ -73,9 +78,11 @@ async function launch(owner: Owner, row: Row) {
  * it started. Safe to call often and from several places at once.
  */
 export async function dispatchOutbox(owner: Owner): Promise<number> {
-  const db = sql();
-  const rows = await db<Row[]>`
-    select id, topic, payload from bank.claim_outbox(${owner}, 25)`;
+  const db = bankDb();
+  // `bank.claim_outbox(p_owner, p_limit) returns setof bank.outbox`: up to 25
+  // pending messages, claimed with `for update skip locked`.
+  const { rows } = await sql<Row>`
+    select id, topic, payload from bank.claim_outbox(${owner}, 25)`.execute(db);
   let started = 0;
   for (const row of rows) {
     try {
@@ -87,16 +94,31 @@ export async function dispatchOutbox(owner: Owner): Promise<number> {
         // Already started by an earlier attempt: record that run.
         runId = error.conflictingRunId ?? "";
       }
-      await db`
-        update bank.outbox set status = 'dispatched', run_id = ${runId}
-        where id = ${row.id} and status = 'pending'`;
+      await db
+        .updateTable("bank.outbox")
+        .set({ status: "dispatched", runId })
+        .where("id", "=", row.id)
+        .where("status", "=", "pending")
+        .execute();
       started += 1;
     } catch (error) {
       console.error("[bank] outbox", row.topic, error);
-      await db`
-        update bank.outbox set last_error = ${error instanceof Error ? error.message.slice(0, 300) : "start failed"},
-               status = case when attempts >= 8 then 'failed' else status end
-        where id = ${row.id}`;
+      await db
+        .updateTable("bank.outbox")
+        .set((eb) => ({
+          lastError:
+            error instanceof Error
+              ? error.message.slice(0, 300)
+              : "start failed",
+          status: eb
+            .case()
+            .when("attempts", ">=", 8)
+            .then(sql<string>`'failed'`)
+            .else(eb.ref("status"))
+            .end(),
+        }))
+        .where("id", "=", row.id)
+        .execute();
     }
   }
   return started;
@@ -108,11 +130,15 @@ export async function dispatchOutbox(owner: Owner): Promise<number> {
  * is waiting for. Best effort: a run that is not woken still wakes itself.
  */
 export async function wakeSleepers(owner: Owner): Promise<number> {
-  const runs = await sql()<{ runId: string | null }[]>`
-    select run_id from bank.workflow_runs
-    where owner = ${owner} and status in ('sleeping', 'waiting') and run_id is not null
-      -- A Growth run waits on GitHub, not on the bank's clock: waking it only spends API calls.
-      and kind <> 'growth'`;
+  const runs = await bankDb()
+    .selectFrom("bank.workflow_runs")
+    .select("runId")
+    .where("owner", "=", owner)
+    .where("status", "in", ["sleeping", "waiting"])
+    .where("runId", "is not", null)
+    // A Growth run waits on GitHub, not on the bank's clock: waking it only spends API calls.
+    .where("kind", "<>", "growth")
+    .execute();
   let woken = 0;
   await Promise.all(
     runs.map(async (run) => {
@@ -137,15 +163,35 @@ export async function kick(
   options: { wake?: boolean } = {},
 ): Promise<void> {
   try {
-    await sql()`
-      insert into bank.outbox (owner, topic, payload)
-      select ${owner}, 'clock.advanced', jsonb_build_object('through', (bank.today(${owner}) - 1)::text)
-      from bank.banks k
-      where k.owner = ${owner} and k.eod_through < bank.today(${owner}) - 1
-        and not exists (
-          select 1 from bank.outbox o
-          where o.owner = ${owner} and o.topic = 'clock.advanced'
-            and o.status in ('pending', 'dispatched'))`;
+    await bankDb()
+      .insertInto("bank.outbox")
+      .columns(["owner", "topic", "payload"])
+      .expression((eb) =>
+        eb
+          .selectFrom("bank.banks as k")
+          .select([
+            eb.val(owner).as("owner"),
+            sql<string>`'clock.advanced'`.as("topic"),
+            sql<Json>`jsonb_build_object('through', (${bankToday(owner)} - 1)::text)`.as(
+              "payload",
+            ),
+          ])
+          .where("k.owner", "=", owner)
+          .where("k.eodThrough", "<", sql<string>`${bankToday(owner)} - 1`)
+          .where((sub) =>
+            sub.not(
+              sub.exists(
+                sub
+                  .selectFrom("bank.outbox as o")
+                  .select(sql<number>`1`.as("one"))
+                  .where("o.owner", "=", owner)
+                  .where("o.topic", "=", "clock.advanced")
+                  .where("o.status", "in", ["pending", "dispatched"]),
+              ),
+            ),
+          ),
+      )
+      .execute();
     await dispatchOutbox(owner);
     if (options.wake) await wakeSleepers(owner);
   } catch (error) {

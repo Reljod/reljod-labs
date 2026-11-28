@@ -3,28 +3,3 @@
 # file not listed here does, and when a listed file no longer does, so this
 # list only shrinks: port a file to the typed client (database() from "@/db",
 # docs/engineering/database.md) and delete its line. Do not add lines.
-
-src/features/bank/core/audit.ts
-src/features/bank/core/bank.db.test.ts
-src/features/bank/core/bank.smoke.test.ts
-src/features/bank/core/day.ts
-src/features/bank/core/db.ts
-src/features/bank/core/engine.ts
-src/features/bank/core/ledger.ts
-src/features/bank/core/reads.ts
-src/features/bank/core/rulebook.ts
-src/features/bank/core/seed.ts
-src/features/bank/core/write-cards-loans.ts
-src/features/bank/server/chat.ts
-src/features/bank/server/container.ts
-src/features/bank/server/db.ts
-src/features/bank/server/growth.ts
-src/features/bank/server/outbox.ts
-src/features/bank/server/run-log.ts
-src/features/bank/server/sandbox.ts
-src/features/bank/server/services/chat.ts
-src/features/bank/server/services/sessions.ts
-src/features/bank/server/services/staff.ts
-src/features/bank/server/sessions.ts
-src/features/bank/server/staff.ts
-src/features/bank/server/workflows.ts

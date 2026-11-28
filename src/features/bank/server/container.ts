@@ -6,7 +6,7 @@ import { auditIn } from "../core/audit";
 import { runRead, runWrite } from "../core/engine";
 import { BANK_MCP_PATH } from "../domain/api";
 import { LIMITS } from "../domain/limits";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import { growthView } from "./growth";
 import { tokenSigner } from "./mcp-auth";
 import { kick } from "./outbox";
@@ -59,14 +59,14 @@ const rate = pgRateLimiter<SpendKind>({
 
 /** The command engine of `core/`, on the bank's own pool. */
 const engine: CommandEngine = {
-  read: (actor, name, input) => runRead(sql(), actor, name, input),
+  read: (actor, name, input) => runRead(bankDb(), actor, name, input),
   write: (actor, name, input, idempotencyKey) =>
-    runWrite(sql(), actor, name, input, { idempotencyKey }),
+    runWrite(bankDb(), actor, name, input, { idempotencyKey }),
 };
 
 const audit: AuditLog = {
   async record(actor, event) {
-    await auditIn(sql(), { actor }, event);
+    await auditIn(bankDb(), { actor }, event);
   },
 };
 

@@ -12,9 +12,15 @@ import { LIMITS } from "../domain/limits";
 import { formatMoney } from "../domain/money";
 import { formatAccountNumber } from "../domain/numbers";
 import { bool, num } from "../domain/rules";
-import type { AccountView, PaymentView } from "../domain/views";
+import type {
+  AccountView,
+  CustomerSummary,
+  PayeeView,
+  PaymentView,
+} from "../domain/views";
 import { staffIdOf } from "./actor";
 import { auditIn } from "./audit";
+import { type NotNull, sql } from "./client";
 import {
   InsufficientFundsError,
   InvalidError,
@@ -39,23 +45,26 @@ import {
 } from "./ledger";
 import { accountById, accountByNumber, paymentById } from "./reads";
 
-type PayeeRow = {
-  id: string;
-  customerId: string;
-  name: string;
-  kind: "person" | "biller";
-  bankCode: string;
-  accountNumber: string;
-  firstPaidOn: BankDate | null;
-  createdOn: BankDate;
-};
+type PayeeRow = Awaited<ReturnType<typeof payeeRow>>;
 
-async function payeeRow(ctx: Ctx, payeeId: string): Promise<PayeeRow> {
-  const [payee] = await ctx.tx<PayeeRow[]>`
-    select id, customer_id, name, kind, bank_code, account_number,
-           first_paid_on, created_on
-    from bank.payees
-    where owner = ${ctx.owner} and id = ${payeeId} and removed_at is null`;
+async function payeeRow(ctx: Ctx, payeeId: string) {
+  const payee = await ctx.tx
+    .selectFrom("bank.payees")
+    .select([
+      "id",
+      "customerId",
+      "name",
+      "kind",
+      "bankCode",
+      "accountNumber",
+      "firstPaidOn",
+      "createdOn",
+    ])
+    .where("owner", "=", ctx.owner)
+    .where("id", "=", payeeId)
+    .where("removedAt", "is", null)
+    .$narrowType<{ kind: PayeeView["kind"] }>()
+    .executeTakeFirst();
   if (!payee) throw new NotFoundError("That payee is not in this bank.");
   return payee;
 }
@@ -81,25 +90,43 @@ async function paymentDecision(
   payee: PayeeRow | null,
   scheduled: boolean,
 ): Promise<PaymentDecision> {
-  const [facts] = await ctx.tx<
-    { kycStatus: "pending" | "verified" | "rejected"; sentToday: number }[]
-  >`
-    select c.kyc_status,
-      coalesce((select sum(p.amount) from bank.payments p
-        where p.owner = ${ctx.owner} and p.from_account_id = ${from.id}
-          and p.submitted_on = ${ctx.today}
-          and p.status not in ('rejected', 'returned', 'reversed')), 0)::bigint as sent_today
-    from bank.customers c where c.id = ${from.customerId}`;
+  const facts = await ctx.tx
+    .selectFrom("bank.customers as c")
+    .select((eb) => [
+      "c.kycStatus",
+      sql<number>`coalesce(${eb
+        .selectFrom("bank.payments as p")
+        .select((sub) => sub.fn.sum("p.amount").as("sum"))
+        .where("p.owner", "=", ctx.owner)
+        .where("p.fromAccountId", "=", from.id)
+        .where("p.submittedOn", "=", ctx.today)
+        .where("p.status", "not in", [
+          "rejected",
+          "returned",
+          "reversed",
+        ])}, 0)::bigint`.as("sentToday"),
+    ])
+    .where("c.id", "=", from.customerId)
+    .$narrowType<{ kycStatus: CustomerSummary["kycStatus"] }>()
+    .executeTakeFirst();
   const windowHours = Math.max(
     num(ctx.book, "fraud.velocity", "hours"),
     num(ctx.book, "aml.structuring", "days") * 24,
   );
-  const recent = await ctx.tx<{ at: string; amount: number }[]>`
-    select bank_time as at, amount from bank.payments
-    where owner = ${ctx.owner} and from_account_id = ${from.id}
-      and status not in ('rejected')
-      and bank_time > ${ctx.now}::timestamptz - make_interval(hours => ${windowHours})
-    order by bank_time desc limit 200`;
+  const recent = await ctx.tx
+    .selectFrom("bank.payments")
+    .select(["bankTime as at", "amount"])
+    .where("owner", "=", ctx.owner)
+    .where("fromAccountId", "=", from.id)
+    .where("status", "not in", ["rejected"])
+    .where(
+      "bankTime",
+      ">",
+      sql<string>`${ctx.now}::timestamptz - make_interval(hours => ${windowHours})`,
+    )
+    .orderBy("bankTime", "desc")
+    .limit(200)
+    .execute();
   return checkPayment(ctx.book, {
     kind,
     amount,
@@ -161,20 +188,32 @@ export async function sendPayment(ctx: Ctx, input: SendInput): Promise<Done> {
       reason?: string;
     },
   ) => {
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.payments (
-        owner, kind, from_account_id, to_account_id, payee_id, counterparty,
-        amount, fee, reference, status, status_reason, submitted_on,
-        settles_on, settled_on, hold_id, entry_id, standing_order_id,
-        staff_id, via, bank_time
-      ) values (
-        ${ctx.owner}, ${kind}, ${from.id}, ${to?.id ?? null}, ${payee?.id ?? null},
-        ${counterparty}, ${amount}, ${decision.fee}, ${reference}, ${status},
-        ${extra.reason ?? ""}, ${ctx.today}, ${extra.settlesOn ?? null},
-        ${extra.settledOn ?? null}, ${extra.holdId ?? null}, ${extra.entryId ?? null},
-        ${input.standingOrderId ?? null}, ${staffIdOf(ctx.actor)}, ${ctx.actor.via},
-        ${ctx.now}
-      ) returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.payments")
+      .values({
+        owner: ctx.owner,
+        kind,
+        fromAccountId: from.id,
+        toAccountId: to?.id ?? null,
+        payeeId: payee?.id ?? null,
+        counterparty,
+        amount,
+        fee: decision.fee,
+        reference,
+        status,
+        statusReason: extra.reason ?? "",
+        submittedOn: ctx.today,
+        settlesOn: extra.settlesOn ?? null,
+        settledOn: extra.settledOn ?? null,
+        holdId: extra.holdId ?? null,
+        entryId: extra.entryId ?? null,
+        standingOrderId: input.standingOrderId ?? null,
+        staffId: staffIdOf(ctx.actor),
+        via: ctx.actor.via,
+        bankTime: ctx.now,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The payment was not saved");
     return row.id;
   };
@@ -239,9 +278,12 @@ export async function sendPayment(ctx: Ctx, input: SendInput): Promise<Done> {
   if (!payee)
     throw new InvalidError("A payment to another bank needs a payee.");
   if (!payee.firstPaidOn) {
-    await ctx.tx`
-      update bank.payees set first_paid_on = ${ctx.today}
-      where owner = ${ctx.owner} and id = ${payee.id}`;
+    await ctx.tx
+      .updateTable("bank.payees")
+      .set({ firstPaidOn: ctx.today })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", payee.id)
+      .execute();
   }
 
   if (decision.holds.length > 0) {
@@ -254,18 +296,28 @@ export async function sendPayment(ctx: Ctx, input: SendInput): Promise<Done> {
       ref: paymentId,
     });
     const reviewBy = reviewDeadline(ctx.book, new Date(ctx.now)).toISOString();
-    await ctx.tx`
-      insert into bank.payments (
-        id, owner, kind, from_account_id, payee_id, counterparty, amount, fee,
-        reference, status, status_reason, submitted_on, hold_id,
-        standing_order_id, staff_id, via, bank_time
-      ) values (
-        ${paymentId}, ${ctx.owner}, ${kind}, ${from.id}, ${payee.id},
-        ${counterparty}, ${amount}, ${decision.fee}, ${reference}, 'held',
-        ${decision.holds[0]?.message ?? "Held for review"}, ${ctx.today},
-        ${holdId}, ${input.standingOrderId ?? null}, ${staffIdOf(ctx.actor)},
-        ${ctx.actor.via}, ${ctx.now}
-      )`;
+    await ctx.tx
+      .insertInto("bank.payments")
+      .values({
+        id: paymentId,
+        owner: ctx.owner,
+        kind,
+        fromAccountId: from.id,
+        payeeId: payee.id,
+        counterparty,
+        amount,
+        fee: decision.fee,
+        reference,
+        status: "held",
+        statusReason: decision.holds[0]?.message ?? "Held for review",
+        submittedOn: ctx.today,
+        holdId,
+        standingOrderId: input.standingOrderId ?? null,
+        staffId: staffIdOf(ctx.actor),
+        via: ctx.actor.via,
+        bankTime: ctx.now,
+      })
+      .execute();
     const alertId = await raiseAlert(ctx.tx, ctx.owner, {
       customerId: from.customerId,
       accountId: from.id,
@@ -371,18 +423,6 @@ async function postToClearing(
   );
 }
 
-type HeldPayment = {
-  id: string;
-  fromAccountId: string;
-  payeeName: string;
-  amount: number;
-  fee: number;
-  reference: string;
-  holdId: string;
-  customerId: string;
-  status: string;
-};
-
 /**
  * Ends the review of a held payment: released, it goes to the clearing rail
  * (its hold captured by the posting); rejected, its hold is freed. Shared by
@@ -398,27 +438,48 @@ export async function concludeReview(
     decidedBy: string | null;
   },
 ): Promise<{ paymentId: string; released: boolean } | null> {
-  const [alert] = await ctx.tx<
-    { id: string; paymentId: string | null; status: string; holding: boolean }[]
-  >`
-    select id, payment_id, status, holding from bank.alerts
-    where owner = ${ctx.owner} and id = ${alertId} for update`;
+  const alert = await ctx.tx
+    .selectFrom("bank.alerts")
+    .select(["id", "paymentId", "status", "holding"])
+    .where("owner", "=", ctx.owner)
+    .where("id", "=", alertId)
+    .forUpdate()
+    .executeTakeFirst();
   if (!alert) throw new NotFoundError("That Alert is not in this bank.");
   if (alert.status !== "open" || !alert.holding || !alert.paymentId)
     return null;
-  const [payment] = await ctx.tx<HeldPayment[]>`
-    select p.id, p.from_account_id, coalesce(y.name, p.counterparty) as payee_name,
-           p.amount, p.fee, p.reference, p.hold_id, a.customer_id, p.status
-    from bank.payments p
-    join bank.accounts a on a.id = p.from_account_id
-    left join bank.payees y on y.id = p.payee_id
-    where p.owner = ${ctx.owner} and p.id = ${alert.paymentId}`;
+  const payment = await ctx.tx
+    .selectFrom("bank.payments as p")
+    .innerJoin("bank.accounts as a", "a.id", "p.fromAccountId")
+    .leftJoin("bank.payees as y", "y.id", "p.payeeId")
+    .select((eb) => [
+      "p.id",
+      "p.fromAccountId",
+      eb.fn.coalesce("y.name", "p.counterparty").as("payeeName"),
+      "p.amount",
+      "p.fee",
+      "p.reference",
+      "p.holdId",
+      "a.customerId",
+      "p.status",
+    ])
+    .where("p.owner", "=", ctx.owner)
+    .where("p.id", "=", alert.paymentId)
+    // The join takes the account it was sent from; a held payment holds its money.
+    .$narrowType<{ fromAccountId: NotNull; holdId: NotNull }>()
+    .executeTakeFirst();
   if (!payment || payment.status !== "held") return null;
   await lock(ctx.tx, ctx.owner, [payment.fromAccountId]);
-  await ctx.tx`
-    update bank.alerts set status = ${outcome.status}, decided_by = ${outcome.decidedBy},
-           decision_note = ${outcome.note}, decided_at = now()
-    where id = ${alert.id}`;
+  await ctx.tx
+    .updateTable("bank.alerts")
+    .set({
+      status: outcome.status,
+      decidedBy: outcome.decidedBy,
+      decisionNote: outcome.note,
+      decidedAt: sql<string>`now()`,
+    })
+    .where("id", "=", alert.id)
+    .execute();
   if (outcome.release) {
     const settlesOn = settlementDate(ctx.book, new Date(ctx.now));
     const entryId = await postToClearing(
@@ -430,10 +491,16 @@ export async function concludeReview(
       payment.reference,
       payment.holdId,
     );
-    await ctx.tx`
-      update bank.payments set status = 'clearing', status_reason = 'Released after review',
-             settles_on = ${settlesOn}, entry_id = ${entryId}
-      where id = ${payment.id}`;
+    await ctx.tx
+      .updateTable("bank.payments")
+      .set({
+        status: "clearing",
+        statusReason: "Released after review",
+        settlesOn,
+        entryId,
+      })
+      .where("id", "=", payment.id)
+      .execute();
     await enqueue(ctx.tx, ctx.owner, "payment.clear", {
       paymentId: payment.id,
     });
@@ -445,9 +512,11 @@ export async function concludeReview(
     });
   } else {
     await endHold(ctx.tx, ctx.owner, payment.holdId, "released");
-    await ctx.tx`
-      update bank.payments set status = 'rejected', status_reason = ${outcome.note.slice(0, 200)}
-      where id = ${payment.id}`;
+    await ctx.tx
+      .updateTable("bank.payments")
+      .set({ status: "rejected", statusReason: outcome.note.slice(0, 200) })
+      .where("id", "=", payment.id)
+      .execute();
     await notify(ctx.tx, ctx.owner, {
       customerId: payment.customerId,
       kind: "payment",
@@ -592,10 +661,22 @@ export const payPayee: WriteHandler<CommandInput<"pay_payee">> = {
 
 export const addPayee: WriteHandler<CommandInput<"add_payee">> = {
   async run(ctx, input) {
-    const [customer] = await ctx.tx<{ name: string; payees: number }[]>`
-      select c.name, (select count(*)::int from bank.payees p
-        where p.customer_id = c.id and p.removed_at is null) as payees
-      from bank.customers c where c.owner = ${ctx.owner} and c.id = ${input.customerId}`;
+    const customer = await ctx.tx
+      .selectFrom("bank.customers as c")
+      .select((eb) => [
+        "c.name",
+        eb
+          .selectFrom("bank.payees as p")
+          .select(sql<number>`count(*)::int`.as("count"))
+          .whereRef("p.customerId", "=", "c.id")
+          .where("p.removedAt", "is", null)
+          .$asScalar()
+          .$notNull()
+          .as("payees"),
+      ])
+      .where("c.owner", "=", ctx.owner)
+      .where("c.id", "=", input.customerId)
+      .executeTakeFirst();
     if (!customer)
       throw new NotFoundError("That customer is not in this bank.");
     if (customer.payees >= LIMITS.payeesPerCustomer) {
@@ -603,11 +684,20 @@ export const addPayee: WriteHandler<CommandInput<"add_payee">> = {
         `A customer keeps at most ${LIMITS.payeesPerCustomer} payees.`,
       );
     }
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.payees (owner, customer_id, name, kind, bank_code, account_number, reference, created_on)
-      values (${ctx.owner}, ${input.customerId}, ${input.name}, ${input.kind},
-              ${input.bankCode}, ${input.accountNumber}, ${input.reference ?? ""}, ${ctx.today})
-      returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.payees")
+      .values({
+        owner: ctx.owner,
+        customerId: input.customerId,
+        name: input.name,
+        kind: input.kind,
+        bankCode: input.bankCode,
+        accountNumber: input.accountNumber,
+        reference: input.reference ?? "",
+        createdOn: ctx.today,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The payee was not saved");
     await auditIn(
       ctx.tx,
@@ -629,11 +719,23 @@ export const addPayee: WriteHandler<CommandInput<"add_payee">> = {
 export const removePayee: WriteHandler<CommandInput<"remove_payee">> = {
   async run(ctx, input) {
     const payee = await payeeRow(ctx, input.payeeId);
-    await ctx.tx`
-      update bank.payees set removed_at = now() where owner = ${ctx.owner} and id = ${payee.id}`;
-    const orders = await ctx.tx`
-      update bank.standing_orders set status = 'cancelled'
-      where owner = ${ctx.owner} and payee_id = ${payee.id} and status = 'active'`;
+    await ctx.tx
+      .updateTable("bank.payees")
+      .set({ removedAt: sql<string>`now()` })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", payee.id)
+      .execute();
+    const orders = Number(
+      (
+        await ctx.tx
+          .updateTable("bank.standing_orders")
+          .set({ status: "cancelled" })
+          .where("owner", "=", ctx.owner)
+          .where("payeeId", "=", payee.id)
+          .where("status", "=", "active")
+          .executeTakeFirstOrThrow()
+      ).numUpdatedRows,
+    );
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -641,11 +743,11 @@ export const removePayee: WriteHandler<CommandInput<"remove_payee">> = {
         action: "remove_payee",
         summary: `Removed payee ${payee.name}`,
         target: { kind: "payee", id: payee.id },
-        detail: { standingOrdersCancelled: orders.count },
+        detail: { standingOrdersCancelled: orders },
       },
     );
     return {
-      message: `Removed ${payee.name}${orders.count ? ` and cancelled ${orders.count} scheduled payment(s) to them` : ""}.`,
+      message: `Removed ${payee.name}${orders ? ` and cancelled ${orders} scheduled payment(s) to them` : ""}.`,
       result: { payeeId: payee.id },
     };
   },
@@ -694,10 +796,14 @@ export const createStandingOrder: WriteHandler<
       toId = to.id;
       label = `${to.customerName} ${formatAccountNumber(to.number)}`;
     }
-    const [count] = await ctx.tx<{ count: number }[]>`
-      select count(*)::int as count from bank.standing_orders s
-      join bank.accounts a on a.id = s.from_account_id
-      where s.owner = ${ctx.owner} and a.customer_id = ${from.customerId} and s.status = 'active'`;
+    const count = await ctx.tx
+      .selectFrom("bank.standing_orders as s")
+      .innerJoin("bank.accounts as a", "a.id", "s.fromAccountId")
+      .select(sql<number>`count(*)::int`.as("count"))
+      .where("s.owner", "=", ctx.owner)
+      .where("a.customerId", "=", from.customerId)
+      .where("s.status", "=", "active")
+      .executeTakeFirst();
     if ((count?.count ?? 0) >= LIMITS.standingOrdersPerCustomer) {
       throw new LimitError(
         `A customer keeps at most ${LIMITS.standingOrdersPerCustomer} scheduled payments.`,
@@ -709,14 +815,21 @@ export const createStandingOrder: WriteHandler<
         `One payment may not exceed ${formatMoney(perPayment)}.`,
       );
     }
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.standing_orders (
-        owner, from_account_id, to_account_id, payee_id, amount, frequency,
-        next_run_on, ends_on, reference
-      ) values (
-        ${ctx.owner}, ${from.id}, ${toId}, ${input.payeeId ?? null}, ${input.amount},
-        ${input.frequency}, ${input.startOn}, ${input.endsOn ?? null}, ${input.reference ?? ""}
-      ) returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.standing_orders")
+      .values({
+        owner: ctx.owner,
+        fromAccountId: from.id,
+        toAccountId: toId,
+        payeeId: input.payeeId ?? null,
+        amount: input.amount,
+        frequency: input.frequency,
+        nextRunOn: input.startOn,
+        endsOn: input.endsOn ?? null,
+        reference: input.reference ?? "",
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The scheduled payment was not saved");
     await auditIn(
       ctx.tx,
@@ -743,10 +856,14 @@ export const cancelStandingOrder: WriteHandler<
   CommandInput<"cancel_standing_order">
 > = {
   async run(ctx, input) {
-    const rows = await ctx.tx<{ id: string }[]>`
-      update bank.standing_orders set status = 'cancelled'
-      where owner = ${ctx.owner} and id = ${input.standingOrderId} and status = 'active'
-      returning id`;
+    const rows = await ctx.tx
+      .updateTable("bank.standing_orders")
+      .set({ status: "cancelled" })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", input.standingOrderId)
+      .where("status", "=", "active")
+      .returning("id")
+      .execute();
     if (rows.length === 0)
       throw new StateError("That scheduled payment is not active.");
     await auditIn(
@@ -795,22 +912,40 @@ export const receiveCredit: WriteHandler<CommandInput<"receive_credit">> = {
         { account: account.id, dir: "C", amount: input.amount },
       ],
     );
-    const [payment] = await ctx.tx<{ id: string }[]>`
-      insert into bank.payments (
-        owner, kind, to_account_id, counterparty, amount, reference, status,
-        submitted_on, settled_on, entry_id, staff_id, via, bank_time
-      ) values (
-        ${ctx.owner}, 'incoming', ${account.id}, ${input.from}, ${input.amount},
-        ${input.reference ?? ""}, 'settled', ${ctx.today}, ${ctx.today},
-        ${entryId}, ${staffIdOf(ctx.actor)}, ${ctx.actor.via}, ${ctx.now}
-      ) returning id`;
+    const payment = await ctx.tx
+      .insertInto("bank.payments")
+      .values({
+        owner: ctx.owner,
+        kind: "incoming",
+        toAccountId: account.id,
+        counterparty: input.from,
+        amount: input.amount,
+        reference: input.reference ?? "",
+        status: "settled",
+        submittedOn: ctx.today,
+        settledOn: ctx.today,
+        entryId,
+        staffId: staffIdOf(ctx.actor),
+        via: ctx.actor.via,
+        bankTime: ctx.now,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!payment) throw new Error("The credit was not saved");
-    const recent = await ctx.tx<{ at: string; amount: number }[]>`
-      select bank_time as at, amount from bank.payments
-      where owner = ${ctx.owner} and to_account_id = ${account.id} and kind = 'incoming'
-        and id <> ${payment.id}
-        and bank_time > ${ctx.now}::timestamptz - make_interval(days => ${num(ctx.book, "aml.structuring", "days")})
-      limit 200`;
+    const recent = await ctx.tx
+      .selectFrom("bank.payments")
+      .select(["bankTime as at", "amount"])
+      .where("owner", "=", ctx.owner)
+      .where("toAccountId", "=", account.id)
+      .where("kind", "=", "incoming")
+      .where("id", "<>", payment.id)
+      .where(
+        "bankTime",
+        ">",
+        sql<string>`${ctx.now}::timestamptz - make_interval(days => ${num(ctx.book, "aml.structuring", "days")})`,
+      )
+      .limit(200)
+      .execute();
     const findings = checkIncoming(ctx.book, {
       amount: input.amount,
       recentIncoming: recent,
@@ -901,9 +1036,12 @@ export const reversePayment: WriteHandler<CommandInput<"reverse_payment">> = {
         ref: { paymentId: payment.id },
       },
     );
-    await ctx.tx`
-      update bank.payments set status = 'reversed', status_reason = ${input.reason.slice(0, 200)}
-      where owner = ${ctx.owner} and id = ${payment.id}`;
+    await ctx.tx
+      .updateTable("bank.payments")
+      .set({ status: "reversed", statusReason: input.reason.slice(0, 200) })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", payment.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -953,27 +1091,44 @@ export const openDispute: WriteHandler<CommandInput<"open_dispute">> = {
     const account = await accountById(ctx.tx, ctx.owner, input.accountId);
     if (!account.customerId)
       throw new InvalidError("Only a customer's transaction can be disputed.");
-    const [posting] = await ctx.tx<{ amount: number; description: string }[]>`
-      select p.amount, e.description from bank.postings p
-      join bank.journal_entries e on e.id = p.entry_id
-      where p.owner = ${ctx.owner} and p.entry_id = ${input.entryId}
-        and p.account_id = ${account.id} and p.direction = 'D'
-      order by p.id limit 1`;
+    const posting = await ctx.tx
+      .selectFrom("bank.postings as p")
+      .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+      .select(["p.amount", "e.description"])
+      .where("p.owner", "=", ctx.owner)
+      .where("p.entryId", "=", input.entryId)
+      .where("p.accountId", "=", account.id)
+      .where("p.direction", "=", "D")
+      .orderBy("p.id")
+      .limit(1)
+      .executeTakeFirst();
     if (!posting) {
       throw new NotFoundError(
         "That entry did not take money out of this account.",
       );
     }
-    const [existing] = await ctx.tx`
-      select 1 from bank.disputes
-      where owner = ${ctx.owner} and entry_id = ${input.entryId} and account_id = ${account.id}`;
+    const existing = await ctx.tx
+      .selectFrom("bank.disputes")
+      .select(sql<number>`1`.as("one"))
+      .where("owner", "=", ctx.owner)
+      .where("entryId", "=", input.entryId)
+      .where("accountId", "=", account.id)
+      .executeTakeFirst();
     if (existing) throw new StateError("That transaction is already disputed.");
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.disputes (owner, customer_id, account_id, entry_id, amount, reason, detail, opened_on)
-      values (${ctx.owner}, ${account.customerId}, ${account.id}, ${input.entryId},
-              ${posting.amount}, ${DISPUTE_REASON[input.reason] ?? input.reason},
-              ${input.detail ?? ""}, ${ctx.today})
-      returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.disputes")
+      .values({
+        owner: ctx.owner,
+        customerId: account.customerId,
+        accountId: account.id,
+        entryId: input.entryId,
+        amount: posting.amount,
+        reason: DISPUTE_REASON[input.reason] ?? input.reason,
+        detail: input.detail ?? "",
+        openedOn: ctx.today,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The dispute was not opened");
     await auditIn(
       ctx.tx,
@@ -1004,27 +1159,26 @@ export const openDispute: WriteHandler<CommandInput<"open_dispute">> = {
 
 export const resolveDispute: WriteHandler<CommandInput<"resolve_dispute">> = {
   async describe(ctx, input) {
-    const [dispute] = await ctx.tx<{ amount: number; name: string }[]>`
-      select d.amount, c.name from bank.disputes d join bank.customers c on c.id = d.customer_id
-      where d.owner = ${ctx.owner} and d.id = ${input.disputeId}`;
+    const dispute = await ctx.tx
+      .selectFrom("bank.disputes as d")
+      .innerJoin("bank.customers as c", "c.id", "d.customerId")
+      .select(["d.amount", "c.name"])
+      .where("d.owner", "=", ctx.owner)
+      .where("d.id", "=", input.disputeId)
+      .executeTakeFirst();
     if (!dispute) throw new NotFoundError("That dispute is not in this bank.");
     return input.outcome === "upheld"
       ? `Uphold ${dispute.name}'s dispute and refund ${formatMoney(dispute.amount)} from the bank's losses`
       : `Reject ${dispute.name}'s dispute of ${formatMoney(dispute.amount)}`;
   },
   async run(ctx, input) {
-    const [dispute] = await ctx.tx<
-      {
-        id: string;
-        accountId: string;
-        customerId: string;
-        amount: number;
-        status: string;
-        entryId: number;
-      }[]
-    >`
-      select id, account_id, customer_id, amount, status, entry_id from bank.disputes
-      where owner = ${ctx.owner} and id = ${input.disputeId} for update`;
+    const dispute = await ctx.tx
+      .selectFrom("bank.disputes")
+      .select(["id", "accountId", "customerId", "amount", "status", "entryId"])
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", input.disputeId)
+      .forUpdate()
+      .executeTakeFirst();
     if (!dispute) throw new NotFoundError("That dispute is not in this bank.");
     if (dispute.status !== "open")
       throw new StateError(`That dispute is already ${dispute.status}.`);
@@ -1047,10 +1201,16 @@ export const resolveDispute: WriteHandler<CommandInput<"resolve_dispute">> = {
         { ref: { disputeId: dispute.id } },
       );
     }
-    await ctx.tx`
-      update bank.disputes set status = ${input.outcome}, resolution_note = ${input.note},
-             resolution_entry_id = ${entryId}, resolved_on = ${ctx.today}
-      where id = ${dispute.id}`;
+    await ctx.tx
+      .updateTable("bank.disputes")
+      .set({
+        status: input.outcome,
+        resolutionNote: input.note,
+        resolutionEntryId: entryId,
+        resolvedOn: ctx.today,
+      })
+      .where("id", "=", dispute.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },

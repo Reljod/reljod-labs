@@ -12,7 +12,13 @@ import {
 import { DEFAULT_RULEBOOK } from "../domain/rules";
 import { SEED_STAFF } from "../domain/staff";
 import { auditIn } from "./audit";
-import { jsonb, type Pool } from "./db";
+import {
+  type BankDatabase,
+  type Json,
+  jsonb,
+  type NewBankRow,
+  sql,
+} from "./client";
 import { GL, GL_ACCOUNTS, type Posting } from "./ledger";
 
 /**
@@ -47,50 +53,67 @@ type SeedEntry = {
  * request and from several at once: the bank row is created with `on
  * conflict do nothing`, then locked, and the seed runs in that transaction.
  */
-export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
+export async function ensureBank(
+  db: BankDatabase,
+  owner: Owner,
+): Promise<void> {
   if (seeded.has(owner)) return;
-  const [existing] = await pool<{ seedVersion: number }[]>`
-    select seed_version from bank.banks where owner = ${owner}`;
+  const existing = await db
+    .selectFrom("bank.banks")
+    .select("seedVersion")
+    .where("owner", "=", owner)
+    .executeTakeFirst();
   if (existing && existing.seedVersion >= SEED_VERSION) {
     seeded.add(owner);
     return;
   }
-  await pool.begin(async (tx) => {
-    await tx`insert into bank.banks (owner) values (${owner}) on conflict (owner) do nothing`;
-    const [bank] = await tx<{ seedVersion: number; today: BankDate }[]>`
-      select seed_version, bank.today(owner) as today from bank.banks
-      where owner = ${owner} for update`;
+  await db.transaction().execute(async (tx) => {
+    await tx
+      .insertInto("bank.banks")
+      .values({ owner })
+      .onConflict((oc) => oc.column("owner").doNothing())
+      .execute();
+    const bank = await tx
+      .selectFrom("bank.banks")
+      .select((eb) => [
+        "seedVersion",
+        sql<BankDate>`bank.today(${eb.ref("owner")})`.as("today"),
+      ])
+      .where("owner", "=", owner)
+      .forUpdate()
+      .executeTakeFirst();
     if (!bank || bank.seedVersion >= SEED_VERSION) return;
     const today = bank.today;
     const on = (day: number) => addDays(today, day);
     const id = () => crypto.randomUUID();
     const book = DEFAULT_RULEBOOK;
 
-    await tx`
-      insert into bank.staff ${tx(
-        SEED_STAFF.map((member) => ({ owner, ...member })),
-      )} on conflict (owner, key) do nothing`;
+    await tx
+      .insertInto("bank.staff")
+      .values(SEED_STAFF.map((member) => ({ owner, ...member })))
+      .onConflict((oc) => oc.columns(["owner", "key"]).doNothing())
+      .execute();
 
     // The bank's own books.
     const glId = new Map<string, string>();
-    const accounts: Record<string, unknown>[] = GL_ACCOUNTS.map(
+    const accounts: NewBankRow<"bank.accounts">[] = GL_ACCOUNTS.map(
       (account, index) => {
         const accountId = id();
         glId.set(account.code, accountId);
         return {
           id: accountId,
           owner,
-          customer_id: null,
+          customerId: null,
           number: accountNumber("gl", index + 1),
           kind: "gl",
-          normal_side: account.normal,
-          gl_code: account.code,
+          normalSide: account.normal,
+          glCode: account.code,
           name: account.name,
-          rate_bps: 0,
-          term_months: null,
-          matures_on: null,
-          payout_account_id: null,
-          opened_on: on(-90),
+          rateBps: 0,
+          termMonths: null,
+          maturesOn: null,
+          payoutAccountId: null,
+          openedOn: on(-90),
         };
       },
     );
@@ -150,8 +173,9 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
     const customerId = Object.fromEntries(
       people.map((person) => [person.key, id()]),
     ) as Record<(typeof people)[number]["key"], string>;
-    await tx`
-      insert into bank.customers ${tx(
+    await tx
+      .insertInto("bank.customers")
+      .values(
         people.map((person, index) => ({
           id: customerId[person.key],
           owner,
@@ -160,18 +184,19 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
           email: person.email,
           phone: person.phone,
           address: person.address,
-          date_of_birth: person.dob,
+          dateOfBirth: person.dob,
           occupation: person.occupation,
-          monthly_income: person.income,
-          kyc_status: person.kyc,
+          monthlyIncome: person.income,
+          kycStatus: person.kyc,
           risk: person.risk,
-          is_seed: true,
-          kyc_note:
+          isSeed: true,
+          kycNote:
             person.kyc === "verified"
               ? "Passport and proof of address checked at the Port Calder branch."
               : "",
         })),
-      )}`;
+      )
+      .execute();
 
     // Customer accounts. Sequences per product, so numbers carry on from here.
     const seq = { current: 0, savings: 0, term: 0, loan: 0 };
@@ -180,24 +205,24 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       kind: "current" | "savings" | "term" | "loan",
       name: string,
       opened: number,
-      extra: Record<string, unknown> = {},
+      extra: Partial<NewBankRow<"bank.accounts">> = {},
     ) => {
       const accountId = id();
       seq[kind] += 1;
       accounts.push({
         id: accountId,
         owner,
-        customer_id: customerId[customer],
+        customerId: customerId[customer],
         number: accountNumber(kind, seq[kind]),
         kind,
-        normal_side: kind === "loan" ? "D" : "C",
-        gl_code: null,
+        normalSide: kind === "loan" ? "D" : "C",
+        glCode: null,
         name,
-        rate_bps: kind === "savings" ? savingsRate(book) : 0,
-        term_months: null,
-        matures_on: null,
-        payout_account_id: null,
-        opened_on: on(opened),
+        rateBps: kind === "savings" ? savingsRate(book) : 0,
+        termMonths: null,
+        maturesOn: null,
+        payoutAccountId: null,
+        openedOn: on(opened),
         ...extra,
       });
       return accountId;
@@ -213,10 +238,10 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       "6-month term deposit",
       termOpened,
       {
-        rate_bps: termRate(book, 6),
-        term_months: 6,
-        matures_on: addMonths(on(termOpened), 6),
-        payout_account_id: jorenSavings,
+        rateBps: termRate(book, 6),
+        termMonths: 6,
+        maturesOn: addMonths(on(termOpened), 6),
+        payoutAccountId: jorenSavings,
       },
     );
     const loanRate = 790;
@@ -224,9 +249,9 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
     const loanMonths = 24;
     const disbursedOn = addDays(addMonths(today, -2), -10);
     const jorenLoan = account("joren", "loan", "Loan L000001", 0, {
-      rate_bps: loanRate,
-      term_months: loanMonths,
-      opened_on: disbursedOn,
+      rateBps: loanRate,
+      termMonths: loanMonths,
+      openedOn: disbursedOn,
     });
     const selinCurrent = account("selin", "current", "Everyday account", -6);
     const taviCurrent = account(
@@ -235,7 +260,7 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       "Dunmore Bakery trading",
       -88,
     );
-    await tx`insert into bank.accounts ${tx(accounts)}`;
+    await tx.insertInto("bank.accounts").values(accounts).execute();
 
     // History, as journal entries dated in the past. Each goes through
     // `post_entry`, so each balances and none overdraws.
@@ -472,16 +497,17 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
     }
 
     entries.sort((a, b) => a.day - b.day);
-    await tx`
+    // `bank.post_entries(p_owner, p_entries jsonb) returns bigint[]`: the
+    // entries' ids, posted in order like `bank.post_entry`.
+    await sql<{ ids: number[] }>`
       select bank.post_entries(${owner}, ${jsonb(
-        tx,
         entries.map((entry) => ({
           kind: entry.kind,
           description: entry.description,
           postings: entry.postings,
           opts: { entry_date: on(Math.min(0, entry.day)), via: "seed" },
-        })),
-      )})`;
+        })) as unknown as Json,
+      )}) as ids`.execute(tx);
 
     // Payees, cards, the loan and what is scheduled.
     const payee = (
@@ -496,14 +522,14 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       return {
         id: payeeId,
         owner,
-        customer_id: customerId[customer],
+        customerId: customerId[customer],
         name,
         kind,
-        bank_code: bankCode,
-        account_number: number,
+        bankCode,
+        accountNumber: number,
         reference: "",
-        first_paid_on: paid ? on(-58) : null,
-        created_on: on(-70),
+        firstPaidOn: paid ? on(-58) : null,
+        createdOn: on(-70),
       };
     };
     const calder = payee(
@@ -522,7 +548,7 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       // The rail returns payments to an account ending 0000: a visitor can watch a return.
       payee("tavi", "Old Mill Supplies", "person", "ESTM", "30040000", false),
     ];
-    await tx`insert into bank.payees ${tx(payees)}`;
+    await tx.insertInto("bank.payees").values(payees).execute();
     const card = (
       customer: keyof typeof customerId,
       accountId: string,
@@ -530,83 +556,92 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
       n: number,
     ) => ({
       owner,
-      customer_id: customerId[customer],
-      account_id: accountId,
+      customerId: customerId[customer],
+      accountId,
       token: `tok_${randomBytes(16).toString("hex")}`,
-      last_four: cardLastFour(n),
-      name_on_card: name.toUpperCase(),
-      expires_on: monthEnd(addMonths(today, 30)),
-      per_transaction_limit: Number(book["cards.limits"].params.perTransaction),
-      daily_limit: Number(book["cards.limits"].params.perDay),
-      issued_on: on(-78),
+      lastFour: cardLastFour(n),
+      nameOnCard: name.toUpperCase(),
+      expiresOn: monthEnd(addMonths(today, 30)),
+      perTransactionLimit: Number(book["cards.limits"].params.perTransaction),
+      dailyLimit: Number(book["cards.limits"].params.perDay),
+      issuedOn: on(-78),
     });
-    await tx`
-      insert into bank.cards ${tx([
+    await tx
+      .insertInto("bank.cards")
+      .values([
         card("mara", maraCurrent, "Mara Voss", 1),
         card("joren", jorenCurrent, "Joren Pike", 2),
         card("tavi", taviCurrent, "Tavi Dunmore", 3),
-      ])}`;
+      ])
+      .execute();
     const loanId = id();
-    await tx`
-      insert into bank.loans ${tx({
+    await tx
+      .insertInto("bank.loans")
+      .values({
         id: loanId,
         owner,
-        customer_id: customerId.joren,
+        customerId: customerId.joren,
         number: loanNumber(1),
         purpose: "A used car",
         principal: loanPrincipal,
-        rate_bps: loanRate,
-        term_months: loanMonths,
-        monthly_payment: payment,
-        declared_income: 4_100_00,
-        declared_expenses: 1_900_00,
+        rateBps: loanRate,
+        termMonths: loanMonths,
+        monthlyPayment: payment,
+        declaredIncome: 4_100_00,
+        declaredExpenses: 1_900_00,
         status: "active",
-        decision: jsonb(tx, { approved: true, findings: [] }),
-        loan_account_id: jorenLoan,
-        disburse_account_id: jorenCurrent,
-        applied_on: addDays(disbursedOn, -1),
-        disbursed_on: disbursedOn,
-      })}`;
-    await tx`
-      insert into bank.loan_instalments ${tx(
+        decision: jsonb<Json>({ approved: true, findings: [] }),
+        loanAccountId: jorenLoan,
+        disburseAccountId: jorenCurrent,
+        appliedOn: addDays(disbursedOn, -1),
+        disbursedOn,
+      })
+      .execute();
+    await tx
+      .insertInto("bank.loan_instalments")
+      .values(
         schedule.map((item) => ({
-          loan_id: loanId,
+          loanId,
           owner,
           n: item.n,
-          due_on: item.dueOn,
+          dueOn: item.dueOn,
           principal: item.principal,
           interest: item.interest,
           payment: item.payment,
-          balance_after: item.balanceAfter,
+          balanceAfter: item.balanceAfter,
           status: paid.includes(item) ? "paid" : "due",
-          paid_on: paid.includes(item) ? item.dueOn : null,
+          paidOn: paid.includes(item) ? item.dueOn : null,
         })),
-      )}`;
-    await tx`
-      insert into bank.standing_orders ${tx([
+      )
+      .execute();
+    await tx
+      .insertInto("bank.standing_orders")
+      .values([
         {
           owner,
-          from_account_id: maraCurrent,
-          to_account_id: null,
-          payee_id: calder.id,
+          fromAccountId: maraCurrent,
+          toAccountId: null,
+          payeeId: calder.id,
           amount: 1_150_00,
           frequency: "monthly",
-          next_run_on: on(2),
+          nextRunOn: on(2),
           reference: "Rent, 14 Saltmarsh Row",
         },
         {
           owner,
-          from_account_id: maraCurrent,
-          to_account_id: maraSavings,
-          payee_id: null,
+          fromAccountId: maraCurrent,
+          toAccountId: maraSavings,
+          payeeId: null,
           amount: 400_00,
           frequency: "monthly",
-          next_run_on: on(3),
+          nextRunOn: on(3),
           reference: "To savings",
         },
-      ])}`;
-    await tx`
-      insert into bank.counters ${tx([
+      ])
+      .execute();
+    await tx
+      .insertInto("bank.counters")
+      .values([
         { owner, name: "customer", value: people.length },
         { owner, name: "account:current", value: seq.current },
         { owner, name: "account:savings", value: seq.savings },
@@ -614,32 +649,41 @@ export async function ensureBank(pool: Pool, owner: Owner): Promise<void> {
         { owner, name: "account:loan", value: seq.loan },
         { owner, name: "card", value: 3 },
         { owner, name: "loan", value: 1 },
-      ])} on conflict (owner, name) do nothing`;
-    await tx`
-      insert into bank.notifications ${tx([
+      ])
+      .onConflict((oc) => oc.columns(["owner", "name"]).doNothing())
+      .execute();
+    await tx
+      .insertInto("bank.notifications")
+      .values([
         {
           owner,
-          customer_id: customerId.mara,
+          customerId: customerId.mara,
           kind: "credit",
           title: "You received MRF 3,400.00",
           body: "From Harlow & Reed Shipping: salary.",
-          delivered: jsonb(tx, ["inbox", "email", "push"]),
-          bank_time: `${on(-2)}T08:05:00Z`,
+          delivered: jsonb<Json>(["inbox", "email", "push"]),
+          bankTime: `${on(-2)}T08:05:00Z`,
         },
         {
           owner,
-          customer_id: customerId.selin,
+          customerId: customerId.selin,
           kind: "welcome",
           title: "Welcome to Tidewater Bank",
           body: "We are verifying your identity; until then some limits apply.",
-          delivered: jsonb(tx, ["inbox", "email", "push"]),
-          bank_time: `${on(-6)}T10:12:00Z`,
+          delivered: jsonb<Json>(["inbox", "email", "push"]),
+          bankTime: `${on(-6)}T10:12:00Z`,
         },
-      ])}`;
-    await tx`
-      update bank.banks set seed_version = ${SEED_VERSION}, seeded_at = now(),
-             eod_through = ${on(-1)}
-      where owner = ${owner}`;
+      ])
+      .execute();
+    await tx
+      .updateTable("bank.banks")
+      .set({
+        seedVersion: SEED_VERSION,
+        seededAt: sql<string>`now()`,
+        eodThrough: on(-1),
+      })
+      .where("owner", "=", owner)
+      .execute();
     await auditIn(
       tx,
       { owner, system: "Tidewater Bank" },

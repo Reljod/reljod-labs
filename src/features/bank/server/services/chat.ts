@@ -1,4 +1,4 @@
-import { isUuid } from "../../core/db";
+import { isUuid } from "../../core/client";
 import { InvalidError, NotFoundError } from "../../core/errors";
 import {
   type ChatEvent,

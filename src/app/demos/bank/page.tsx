@@ -10,7 +10,7 @@ import {
   BankProvider,
   type FirstView,
 } from "@/features/bank/components/use-bank";
-import { isUuid } from "@/features/bank/core/db";
+import { isUuid } from "@/features/bank/core/client";
 import { DEMO_PATH, isTab } from "@/features/bank/domain/api";
 import type {
   CustomerSummary,

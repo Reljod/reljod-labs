@@ -9,7 +9,9 @@ import {
   formatAccountNumber,
 } from "../domain/numbers";
 import { bool } from "../domain/rules";
+import type { CustomerSummary } from "../domain/views";
 import { auditIn } from "./audit";
+import { sql } from "./client";
 import { InvalidError, LimitError, NotFoundError, StateError } from "./errors";
 import {
   type Ctx,
@@ -23,32 +25,33 @@ import {
 } from "./ledger";
 import { accountById } from "./reads";
 
-type CustomerRow = {
-  id: string;
-  number: string;
-  name: string;
-  kycStatus: "pending" | "verified" | "rejected";
-  risk: "low" | "standard" | "high";
-  monthlyIncome: number;
-};
-
 export async function customerRow(
   ctx: Ctx,
   customerId: string,
   forUpdate = false,
-): Promise<CustomerRow> {
-  const [customer] = await ctx.tx<CustomerRow[]>`
-    select id, number, name, kyc_status, risk, monthly_income
-    from bank.customers where owner = ${ctx.owner} and id = ${customerId}
-    ${forUpdate ? ctx.tx`for update` : ctx.tx``}`;
+) {
+  let query = ctx.tx
+    .selectFrom("bank.customers")
+    .select(["id", "number", "name", "kycStatus", "risk", "monthlyIncome"])
+    .where("owner", "=", ctx.owner)
+    .where("id", "=", customerId)
+    .$narrowType<{
+      kycStatus: CustomerSummary["kycStatus"];
+      risk: CustomerSummary["risk"];
+    }>();
+  if (forUpdate) query = query.forUpdate();
+  const customer = await query.executeTakeFirst();
   if (!customer) throw new NotFoundError("That customer is not in this bank.");
   return customer;
 }
 
 export const openCustomer: WriteHandler<CommandInput<"open_customer">> = {
   async run(ctx, input) {
-    const [count] = await ctx.tx<{ count: number }[]>`
-      select count(*)::int as count from bank.customers where owner = ${ctx.owner}`;
+    const count = await ctx.tx
+      .selectFrom("bank.customers")
+      .select(sql<number>`count(*)::int`.as("count"))
+      .where("owner", "=", ctx.owner)
+      .executeTakeFirst();
     if ((count?.count ?? 0) >= LIMITS.customersPerBank) {
       throw new LimitError(
         `This bank holds at most ${LIMITS.customersPerBank} customers.`,
@@ -58,15 +61,21 @@ export const openCustomer: WriteHandler<CommandInput<"open_customer">> = {
       throw new InvalidError("A customer must be at least 18.");
     }
     const number = customerNumber(await nextSeq(ctx.tx, ctx.owner, "customer"));
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.customers (
-        owner, number, name, email, phone, address, date_of_birth, occupation,
-        monthly_income
-      ) values (
-        ${ctx.owner}, ${number}, ${input.name}, ${input.email}, ${input.phone},
-        ${input.address}, ${input.dateOfBirth}, ${input.occupation},
-        ${input.monthlyIncome}
-      ) returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.customers")
+      .values({
+        owner: ctx.owner,
+        number,
+        name: input.name,
+        email: input.email,
+        phone: input.phone,
+        address: input.address,
+        dateOfBirth: input.dateOfBirth,
+        occupation: input.occupation,
+        monthlyIncome: input.monthlyIncome,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The customer was not saved");
     await auditIn(
       ctx.tx,
@@ -98,14 +107,27 @@ export const updateCustomer: WriteHandler<CommandInput<"update_customer">> = {
       ["email", "phone", "address", "occupation", "monthlyIncome"] as const
     ).filter((key) => input[key] !== undefined);
     if (changed.length === 0) throw new InvalidError("Nothing to change.");
-    await ctx.tx`
-      update bank.customers set
-        email = coalesce(${input.email ?? null}, email),
-        phone = coalesce(${input.phone ?? null}, phone),
-        address = coalesce(${input.address ?? null}, address),
-        occupation = coalesce(${input.occupation ?? null}, occupation),
-        monthly_income = coalesce(${input.monthlyIncome ?? null}, monthly_income)
-      where owner = ${ctx.owner} and id = ${customer.id}`;
+    await ctx.tx
+      .updateTable("bank.customers")
+      .set((eb) => ({
+        email: eb.fn.coalesce(eb.val(input.email ?? null), eb.ref("email")),
+        phone: eb.fn.coalesce(eb.val(input.phone ?? null), eb.ref("phone")),
+        address: eb.fn.coalesce(
+          eb.val(input.address ?? null),
+          eb.ref("address"),
+        ),
+        occupation: eb.fn.coalesce(
+          eb.val(input.occupation ?? null),
+          eb.ref("occupation"),
+        ),
+        monthlyIncome: eb.fn.coalesce(
+          eb.val(input.monthlyIncome ?? null),
+          eb.ref("monthlyIncome"),
+        ),
+      }))
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", customer.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -135,9 +157,12 @@ export const decideKyc: WriteHandler<CommandInput<"decide_kyc">> = {
         `${customer.name}'s identity is already ${input.decision}.`,
       );
     }
-    await ctx.tx`
-      update bank.customers set kyc_status = ${input.decision}, kyc_note = ${input.note}
-      where owner = ${ctx.owner} and id = ${customer.id}`;
+    await ctx.tx
+      .updateTable("bank.customers")
+      .set({ kycStatus: input.decision, kycNote: input.note })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", customer.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -172,10 +197,14 @@ export const decideKyc: WriteHandler<CommandInput<"decide_kyc">> = {
 };
 
 async function openAccounts(ctx: Ctx, customerId: string): Promise<number> {
-  const [row] = await ctx.tx<{ count: number }[]>`
-    select count(*)::int as count from bank.accounts
-    where owner = ${ctx.owner} and customer_id = ${customerId}
-      and kind <> 'loan' and status <> 'closed'`;
+  const row = await ctx.tx
+    .selectFrom("bank.accounts")
+    .select(sql<number>`count(*)::int`.as("count"))
+    .where("owner", "=", ctx.owner)
+    .where("customerId", "=", customerId)
+    .where("kind", "<>", "loan")
+    .where("status", "<>", "closed")
+    .executeTakeFirst();
   return row?.count ?? 0;
 }
 
@@ -199,11 +228,20 @@ export const openAccount: WriteHandler<CommandInput<"open_account">> = {
     const label =
       input.name?.trim() ||
       (input.kind === "current" ? "Current account" : "Savings account");
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.accounts (owner, customer_id, number, kind, normal_side, name, rate_bps, opened_on)
-      values (${ctx.owner}, ${customer.id}, ${number}, ${input.kind}, 'C', ${label},
-              ${input.kind === "savings" ? savingsRate(ctx.book) : 0}, ${ctx.today})
-      returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.accounts")
+      .values({
+        owner: ctx.owner,
+        customerId: customer.id,
+        number,
+        kind: input.kind,
+        normalSide: "C",
+        name: label,
+        rateBps: input.kind === "savings" ? savingsRate(ctx.book) : 0,
+        openedOn: ctx.today,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The account was not opened");
     await auditIn(
       ctx.tx,
@@ -255,15 +293,23 @@ export const openTermDeposit: WriteHandler<CommandInput<"open_term_deposit">> =
       );
       const rateBps = termRate(ctx.book, input.termMonths);
       const maturesOn = addMonths(ctx.today, input.termMonths);
-      const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.accounts (
-        owner, customer_id, number, kind, normal_side, name, rate_bps,
-        term_months, matures_on, payout_account_id, opened_on
-      ) values (
-        ${ctx.owner}, ${customer.id}, ${number}, 'term', 'C',
-        ${`${input.termMonths}-month term deposit`}, ${rateBps},
-        ${input.termMonths}, ${maturesOn}, ${from.id}, ${ctx.today}
-      ) returning id`;
+      const row = await ctx.tx
+        .insertInto("bank.accounts")
+        .values({
+          owner: ctx.owner,
+          customerId: customer.id,
+          number,
+          kind: "term",
+          normalSide: "C",
+          name: `${input.termMonths}-month term deposit`,
+          rateBps,
+          termMonths: input.termMonths,
+          maturesOn,
+          payoutAccountId: from.id,
+          openedOn: ctx.today,
+        })
+        .returning("id")
+        .executeTakeFirst();
       if (!row) throw new Error("The term deposit was not opened");
       const entryId = await post(
         ctx.tx,
@@ -314,9 +360,12 @@ export const setAccountStatus: WriteHandler<
     if (account.status === input.status) {
       throw new StateError(`That account is already ${input.status}.`);
     }
-    await ctx.tx`
-      update bank.accounts set status = ${input.status}
-      where owner = ${ctx.owner} and id = ${account.id}`;
+    await ctx.tx
+      .updateTable("bank.accounts")
+      .set({ status: input.status })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", account.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -365,16 +414,35 @@ export const closeAccount: WriteHandler<CommandInput<"close_account">> = {
     }
     if (account.held !== 0)
       throw new StateError("The account still has holds on it.");
-    const [busy] = await ctx.tx<
-      { loans: number; clearing: number; terms: number }[]
-    >`
-      select
-        (select count(*)::int from bank.loans where owner = ${ctx.owner}
-          and disburse_account_id = ${account.id} and status in ('accepted', 'active', 'arrears')) as loans,
-        (select count(*)::int from bank.payments where owner = ${ctx.owner}
-          and from_account_id = ${account.id} and status in ('clearing', 'held')) as clearing,
-        (select count(*)::int from bank.accounts where owner = ${ctx.owner}
-          and payout_account_id = ${account.id} and status <> 'closed') as terms`;
+    const count = sql<number>`count(*)::int`;
+    const busy = await ctx.tx
+      .selectNoFrom((eb) => [
+        eb
+          .selectFrom("bank.loans")
+          .select(count.as("count"))
+          .where("owner", "=", ctx.owner)
+          .where("disburseAccountId", "=", account.id)
+          .where("status", "in", ["accepted", "active", "arrears"])
+          .$asScalar()
+          .as("loans"),
+        eb
+          .selectFrom("bank.payments")
+          .select(count.as("count"))
+          .where("owner", "=", ctx.owner)
+          .where("fromAccountId", "=", account.id)
+          .where("status", "in", ["clearing", "held"])
+          .$asScalar()
+          .as("clearing"),
+        eb
+          .selectFrom("bank.accounts")
+          .select(count.as("count"))
+          .where("owner", "=", ctx.owner)
+          .where("payoutAccountId", "=", account.id)
+          .where("status", "<>", "closed")
+          .$asScalar()
+          .as("terms"),
+      ])
+      .executeTakeFirst();
     if (busy?.loans)
       throw new StateError("A loan is repaid from this account.");
     if (busy?.clearing)
@@ -403,17 +471,44 @@ export const closeAccount: WriteHandler<CommandInput<"close_account">> = {
         ],
       );
     }
-    const cards = await ctx.tx`
-      update bank.cards set status = 'cancelled'
-      where owner = ${ctx.owner} and account_id = ${account.id} and status <> 'cancelled'`;
-    const orders = await ctx.tx`
-      update bank.standing_orders set status = 'cancelled'
-      where owner = ${ctx.owner} and status = 'active'
-        and (from_account_id = ${account.id} or to_account_id = ${account.id})`;
-    await ctx.tx`
-      update bank.accounts set status = 'closed', closed_on = ${ctx.today},
-             interest_accrued = 0, interest_carry = 0
-      where owner = ${ctx.owner} and id = ${account.id}`;
+    const cards = Number(
+      (
+        await ctx.tx
+          .updateTable("bank.cards")
+          .set({ status: "cancelled" })
+          .where("owner", "=", ctx.owner)
+          .where("accountId", "=", account.id)
+          .where("status", "<>", "cancelled")
+          .executeTakeFirstOrThrow()
+      ).numUpdatedRows,
+    );
+    const orders = Number(
+      (
+        await ctx.tx
+          .updateTable("bank.standing_orders")
+          .set({ status: "cancelled" })
+          .where("owner", "=", ctx.owner)
+          .where("status", "=", "active")
+          .where((eb) =>
+            eb.or([
+              eb("fromAccountId", "=", account.id),
+              eb("toAccountId", "=", account.id),
+            ]),
+          )
+          .executeTakeFirstOrThrow()
+      ).numUpdatedRows,
+    );
+    await ctx.tx
+      .updateTable("bank.accounts")
+      .set({
+        status: "closed",
+        closedOn: ctx.today,
+        interestAccrued: 0,
+        interestCarry: 0,
+      })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", account.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -422,13 +517,13 @@ export const closeAccount: WriteHandler<CommandInput<"close_account">> = {
         summary: `Closed account ${account.number}`,
         target: { kind: "account", id: account.id },
         detail: {
-          cardsCancelled: cards.count,
-          standingOrdersCancelled: orders.count,
+          cardsCancelled: cards,
+          standingOrdersCancelled: orders,
         },
       },
     );
     return {
-      message: `Closed account ${formatAccountNumber(account.number)}${cards.count ? `, cancelling ${cards.count} card(s)` : ""}${orders.count ? ` and ${orders.count} scheduled payment(s)` : ""}.`,
+      message: `Closed account ${formatAccountNumber(account.number)}${cards ? `, cancelling ${cards} card(s)` : ""}${orders ? ` and ${orders} scheduled payment(s)` : ""}.`,
       result: { accountId: account.id, status: "closed" },
     };
   },
@@ -461,9 +556,12 @@ export const setOverdraft: WriteHandler<CommandInput<"set_overdraft">> = {
     if (account.balance - account.held + input.limit < 0) {
       throw new StateError("The account is already overdrawn past that limit.");
     }
-    await ctx.tx`
-      update bank.accounts set overdraft_limit = ${input.limit}
-      where owner = ${ctx.owner} and id = ${account.id}`;
+    await ctx.tx
+      .updateTable("bank.accounts")
+      .set({ overdraftLimit: input.limit })
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", account.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },

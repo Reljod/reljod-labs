@@ -13,10 +13,25 @@ import { dailyInterest, termInterest } from "../domain/lending";
 import { formatMoney } from "../domain/money";
 import { formatAccountNumber } from "../domain/numbers";
 import { num } from "../domain/rules";
-import type { StatementBody } from "../domain/views";
+import type {
+  PayeeView,
+  StandingOrderView,
+  StatementBody,
+} from "../domain/views";
 import { systemActor } from "./actor";
 import { auditIn } from "./audit";
-import { jsonb, type Pool, type Tx } from "./db";
+import {
+  type BankDatabase,
+  bankNow,
+  bankToday,
+  type Db,
+  inSavepoint,
+  type Json,
+  jsonb,
+  type NotNull,
+  sql,
+  type Tx,
+} from "./client";
 import { fromDatabase, isSafeError } from "./errors";
 import { type Ctx, endHold, GL, gl, lock, notify, post } from "./ledger";
 import { accountById } from "./reads";
@@ -54,20 +69,28 @@ async function systemCtx(tx: Tx, owner: Owner, name: string): Promise<Ctx> {
  * the work (`bank.commands`), so a retry returns the first result.
  */
 async function once<T>(
-  pool: Pool,
+  db: BankDatabase,
   owner: Owner,
   key: string,
   work: (tx: Tx) => Promise<T>,
 ): Promise<T> {
   try {
-    return (await pool.begin(async (tx) => {
-      const [prior] = await tx<{ result: { value: T } | null }[]>`
-        select bank.begin_command(${owner}, ${key}, 'system', 'system') as result`;
+    return await db.transaction().execute(async (tx) => {
+      // `bank.begin_command(...) returns jsonb`: the first run's result, or null.
+      const {
+        rows: [prior],
+      } = await sql<{ result: { value: T } | null }>`
+        select bank.begin_command(${owner}, ${key}, 'system', 'system') as result`.execute(
+        tx,
+      );
       if (prior?.result) return prior.result.value;
-      const value = await work(tx as unknown as Tx);
-      await tx`select bank.finish_command(${owner}, ${key}, ${tx.json({ value: value ?? null } as never)})`;
+      const value = await work(tx);
+      // `bank.finish_command(...) returns void`.
+      await sql`select bank.finish_command(${owner}, ${key}, ${jsonb({ value: value ?? null } as Json)})`.execute(
+        tx,
+      );
       return value;
-    })) as T;
+    });
   } catch (error) {
     throw fromDatabase(error);
   }
@@ -86,36 +109,35 @@ export type ClearingResult =
  * or returned (it goes back to the customer, with the reason).
  */
 export async function clearPayment(
-  pool: Pool,
+  db: BankDatabase,
   owner: Owner,
   paymentId: string,
 ): Promise<ClearingResult> {
-  return pool.begin(async (raw) => {
-    const tx = raw as unknown as Tx;
-    const [payment] = await tx<
-      {
-        id: string;
-        status: string;
-        settlesOn: BankDate;
-        amount: number;
-        fromAccountId: string;
-        customerId: string;
-        payeeName: string;
-        payeeNumber: string;
-        today: BankDate;
-        secondsToSettle: number;
-      }[]
-    >`
-      select p.id, p.status, p.settles_on, p.amount, p.from_account_id,
-             a.customer_id, coalesce(y.name, p.counterparty) as payee_name,
-             coalesce(y.account_number, '') as payee_number,
-             bank.today(${owner}) as today,
-             extract(epoch from (p.settles_on::timestamp at time zone 'UTC') - bank.now(${owner}))::bigint as seconds_to_settle
-      from bank.payments p
-      join bank.accounts a on a.id = p.from_account_id
-      left join bank.payees y on y.id = p.payee_id
-      where p.owner = ${owner} and p.id = ${paymentId}
-      for update of p`;
+  return db.transaction().execute(async (tx): Promise<ClearingResult> => {
+    const payment = await tx
+      .selectFrom("bank.payments as p")
+      .innerJoin("bank.accounts as a", "a.id", "p.fromAccountId")
+      .leftJoin("bank.payees as y", "y.id", "p.payeeId")
+      .select((eb) => [
+        "p.id",
+        "p.status",
+        "p.settlesOn",
+        "p.amount",
+        "p.fromAccountId",
+        "a.customerId",
+        eb.fn.coalesce("y.name", "p.counterparty").as("payeeName"),
+        eb.fn.coalesce("y.accountNumber", sql<string>`''`).as("payeeNumber"),
+        bankToday(owner).as("today"),
+        sql<number>`extract(epoch from (${eb.ref("p.settlesOn")}::timestamp at time zone 'UTC') - ${bankNow(owner)})::bigint`.as(
+          "secondsToSettle",
+        ),
+      ])
+      .where("p.owner", "=", owner)
+      .where("p.id", "=", paymentId)
+      .forUpdate("p")
+      // A payment in clearing left an account and has a settlement date.
+      .$narrowType<{ fromAccountId: NotNull; settlesOn: NotNull }>()
+      .executeTakeFirst();
     if (!payment)
       return { state: "gone", note: "The payment no longer exists" };
     if (payment.status !== "clearing") {
@@ -153,10 +175,11 @@ export async function clearPayment(
         ],
         { ref: { paymentId: payment.id }, entryDate: settledOn },
       );
-      await tx`
-        update bank.payments set status = 'settled', settled_on = ${settledOn},
-               settle_entry_id = ${entryId}
-        where id = ${payment.id}`;
+      await tx
+        .updateTable("bank.payments")
+        .set({ status: "settled", settledOn, settleEntryId: entryId })
+        .where("id", "=", payment.id)
+        .execute();
       await auditIn(
         tx,
         { owner, system: "Clearing rail" },
@@ -204,11 +227,16 @@ export async function clearPayment(
       );
       charged = fee;
     }
-    await tx`
-      update bank.payments set status = 'returned', settled_on = ${settledOn},
-             settle_entry_id = ${entryId},
-             status_reason = ${`${outcome.code}: ${outcome.reason}`}
-      where id = ${payment.id}`;
+    await tx
+      .updateTable("bank.payments")
+      .set({
+        status: "returned",
+        settledOn,
+        settleEntryId: entryId,
+        statusReason: `${outcome.code}: ${outcome.reason}`,
+      })
+      .where("id", "=", payment.id)
+      .execute();
     await notify(tx, owner, {
       customerId: payment.customerId,
       kind: "payment",
@@ -232,7 +260,7 @@ export async function clearPayment(
       },
     );
     return { state: "returned", note: `${outcome.code}: ${outcome.reason}` };
-  }) as Promise<ClearingResult>;
+  });
 }
 
 // Review deadline --------------------------------------------------------------
@@ -243,16 +271,22 @@ export type ReviewResult =
 
 /** One look at an open Alert: past its deadline, the Rule decides it. */
 export async function reviewDeadline(
-  pool: Pool,
+  db: BankDatabase,
   owner: Owner,
   alertId: string,
 ): Promise<ReviewResult> {
-  return pool.begin(async (raw) => {
-    const tx = raw as unknown as Tx;
-    const [alert] = await tx<{ status: string; secondsLeft: number }[]>`
-      select status,
-             extract(epoch from review_by - bank.now(${owner}))::bigint as seconds_left
-      from bank.alerts where owner = ${owner} and id = ${alertId}`;
+  return db.transaction().execute(async (tx): Promise<ReviewResult> => {
+    const alert = await tx
+      .selectFrom("bank.alerts")
+      .select((eb) => [
+        "status",
+        sql<number>`extract(epoch from ${eb.ref("reviewBy")} - ${bankNow(owner)})::bigint`.as(
+          "secondsLeft",
+        ),
+      ])
+      .where("owner", "=", owner)
+      .where("id", "=", alertId)
+      .executeTakeFirst();
     if (!alert || alert.status !== "open") {
       return {
         state: "decided",
@@ -287,43 +321,48 @@ export async function reviewDeadline(
       state: "timed_out",
       note: release ? "Released by the Rule" : "Rejected by the Rule",
     };
-  }) as Promise<ReviewResult>;
+  });
 }
 
 // Statements -------------------------------------------------------------------
 
 /** Builds (or rebuilds) an account's statement for a period from the ledger. */
 export async function generateStatement(
-  db: Pool | Tx,
+  db: Db,
   owner: Owner,
   accountId: string,
   periodStart: BankDate,
   periodEnd: BankDate,
 ): Promise<{ statementId: string; lines: number }> {
   const account = await accountById(db, owner, accountId);
-  const [customer] = await db<
-    { name: string; address: string; bankName: string }[]
-  >`
-    select c.name, c.address, k.name as bank_name
-    from bank.customers c join bank.banks k on k.owner = c.owner
-    where c.id = ${account.customerId}`;
-  const [opening] = await db<{ balance: number }[]>`
-    select coalesce(sum(case when p.direction = 'C' then p.amount else -p.amount end), 0)::bigint as balance
-    from bank.postings p join bank.journal_entries e on e.id = p.entry_id
-    where p.owner = ${owner} and p.account_id = ${accountId} and e.entry_date < ${periodStart}`;
-  const rows = await db<
-    {
-      date: BankDate;
-      description: string;
-      direction: "D" | "C";
-      amount: number;
-    }[]
-  >`
-    select e.entry_date as date, e.description, p.direction, p.amount
-    from bank.postings p join bank.journal_entries e on e.id = p.entry_id
-    where p.owner = ${owner} and p.account_id = ${accountId}
-      and e.entry_date between ${periodStart} and ${periodEnd}
-    order by e.entry_date, p.id`;
+  const customer = await db
+    .selectFrom("bank.customers as c")
+    .innerJoin("bank.banks as k", "k.owner", "c.owner")
+    .select(["c.name", "c.address", "k.name as bankName"])
+    .where("c.id", "=", account.customerId)
+    .executeTakeFirst();
+  const opening = await db
+    .selectFrom("bank.postings as p")
+    .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+    .select((eb) =>
+      sql<number>`coalesce(sum(case when ${eb.ref("p.direction")} = 'C' then ${eb.ref("p.amount")} else -${eb.ref("p.amount")} end), 0)::bigint`.as(
+        "balance",
+      ),
+    )
+    .where("p.owner", "=", owner)
+    .where("p.accountId", "=", accountId)
+    .where("e.entryDate", "<", periodStart)
+    .executeTakeFirst();
+  const rows = await db
+    .selectFrom("bank.postings as p")
+    .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+    .select(["e.entryDate as date", "e.description", "p.direction", "p.amount"])
+    .where("p.owner", "=", owner)
+    .where("p.accountId", "=", accountId)
+    .where((eb) => eb.between("e.entryDate", periodStart, periodEnd))
+    .orderBy("e.entryDate")
+    .orderBy("p.id")
+    .execute();
   let balance = opening?.balance ?? 0;
   let totalIn = 0;
   let totalOut = 0;
@@ -355,12 +394,25 @@ export async function generateStatement(
     totalOut,
     lines,
   };
-  const [row] = await db<{ id: string }[]>`
-    insert into bank.statements (owner, account_id, period_start, period_end, body)
-    values (${owner}, ${accountId}, ${periodStart}, ${periodEnd}, ${jsonb(db, body)})
-    on conflict (account_id, period_start, period_end)
-    do update set body = excluded.body, created_at = now()
-    returning id`;
+  const row = await db
+    .insertInto("bank.statements")
+    .values({
+      owner,
+      accountId,
+      periodStart,
+      periodEnd,
+      body: jsonb(body as unknown as Json),
+    })
+    .onConflict((oc) =>
+      oc
+        .columns(["accountId", "periodStart", "periodEnd"])
+        .doUpdateSet((eb) => ({
+          body: eb.ref("excluded.body"),
+          createdAt: sql<string>`now()`,
+        })),
+    )
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("The statement was not saved");
   return { statementId: row.id, lines: lines.length };
 }
@@ -369,12 +421,18 @@ export async function generateStatement(
 
 /** The dates whose end-of-day is owed: after the last one done, up to `through`. */
 export async function eodDates(
-  pool: Pool,
+  db: BankDatabase,
   owner: Owner,
   through: BankDate,
 ): Promise<BankDate[]> {
-  const [bank] = await pool<{ eodThrough: BankDate | null; today: BankDate }[]>`
-    select eod_through, bank.today(owner) as today from bank.banks where owner = ${owner}`;
+  const bank = await db
+    .selectFrom("bank.banks")
+    .select((eb) => [
+      "eodThrough",
+      sql<BankDate>`bank.today(${eb.ref("owner")})`.as("today"),
+    ])
+    .where("owner", "=", owner)
+    .executeTakeFirst();
   if (!bank) return [];
   const last = through < bank.today ? through : addDays(bank.today, -1);
   return datesAfter(bank.eodThrough ?? addDays(last, -1), last);
@@ -394,12 +452,12 @@ export type EodStep = (typeof EOD_STEPS)[number];
 
 /** One step of one date's end-of-day. Returns a line for the run's trail. */
 export async function runEodStep(
-  pool: Pool,
+  db: BankDatabase,
   owner: Owner,
   date: BankDate,
   step: EodStep,
 ): Promise<string> {
-  return once(pool, owner, `eod:${date}:${step}`, async (tx) => {
+  return once(db, owner, `eod:${date}:${step}`, async (tx) => {
     const ctx = {
       ...(await systemCtx(tx, owner, "End-of-day")),
       today: date,
@@ -428,39 +486,56 @@ async function settleCards(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
   // Merchants send their purchases in at the end of the day. A travel
   // pre-authorisation (a hotel, a hire car) is never sent in: it expires.
-  const due = await tx<
-    {
-      id: string;
-      cardId: string;
-      accountId: string;
-      merchant: string;
-      amount: number;
-      status: string;
-      holdId: string | null;
-      customerId: string;
-    }[]
-  >`
-    select x.id, x.card_id, x.account_id, x.merchant, x.amount, x.status,
-           x.hold_id, k.customer_id
-    from bank.card_authorisations x join bank.cards k on k.id = x.card_id
-    where x.owner = ${owner} and x.status = 'authorised'
-      and x.authorised_on <= ${date} and x.category <> 'travel'
-    order by x.created_at for update of x`;
+  const due = await tx
+    .selectFrom("bank.card_authorisations as x")
+    .innerJoin("bank.cards as k", "k.id", "x.cardId")
+    .select([
+      "x.id",
+      "x.cardId",
+      "x.accountId",
+      "x.merchant",
+      "x.amount",
+      "x.status",
+      "x.holdId",
+      "k.customerId",
+    ])
+    .where("x.owner", "=", owner)
+    .where("x.status", "=", "authorised")
+    .where("x.authorisedOn", "<=", date)
+    .where("x.category", "<>", "travel")
+    .orderBy("x.createdAt")
+    .forUpdate("x")
+    .execute();
   for (const auth of due)
     await settleAuthorisation(tx, owner, null, auth, date);
-  const expired = await tx<{ id: string; holdId: string | null }[]>`
-    select x.id, x.hold_id from bank.card_authorisations x
-    where x.owner = ${owner} and x.status = 'authorised'
-      and x.authorised_on + ${num(ctx.book, "cards.limits", "authDays")}::int <= ${date}
-    for update of x`;
+  const expired = await tx
+    .selectFrom("bank.card_authorisations as x")
+    .select(["x.id", "x.holdId"])
+    .where("x.owner", "=", owner)
+    .where("x.status", "=", "authorised")
+    .where(
+      (eb) =>
+        sql<string>`${eb.ref("x.authorisedOn")} + ${num(ctx.book, "cards.limits", "authDays")}::int`,
+      "<=",
+      date,
+    )
+    .forUpdate("x")
+    .execute();
   for (const auth of expired) {
     if (auth.holdId) await endHold(tx, owner, auth.holdId, "expired");
-    await tx`update bank.card_authorisations set status = 'expired' where id = ${auth.id}`;
+    await tx
+      .updateTable("bank.card_authorisations")
+      .set({ status: "expired" })
+      .where("id", "=", auth.id)
+      .execute();
   }
   // What was settled is paid to the card scheme from the bank's cash.
   const scheme = await gl(tx, owner, GL.cardSettlement);
-  const [owed] = await tx<{ balance: number }[]>`
-    select credits - debits as balance from bank.account_balances where account_id = ${scheme}`;
+  const owed = await tx
+    .selectFrom("bank.account_balances")
+    .select((eb) => eb("credits", "-", eb.ref("debits")).as("balance"))
+    .where("accountId", "=", scheme)
+    .executeTakeFirst();
   if ((owed?.balance ?? 0) > 0) {
     await post(
       tx,
@@ -495,32 +570,34 @@ async function settleCards(ctx: Ctx, date: BankDate): Promise<string> {
 
 async function runScheduled(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
-  const due = await tx<
-    {
-      id: string;
-      fromAccountId: string;
-      toAccountId: string | null;
-      payeeId: string | null;
-      amount: number;
-      frequency: "once" | "weekly" | "monthly";
-      nextRunOn: BankDate;
-      endsOn: BankDate | null;
-      reference: string;
-    }[]
-  >`
-    select id, from_account_id, to_account_id, payee_id, amount, frequency,
-           next_run_on, ends_on, reference
-    from bank.standing_orders
-    where owner = ${owner} and status = 'active' and next_run_on <= ${date}
-    order by created_at for update`;
+  const due = await tx
+    .selectFrom("bank.standing_orders")
+    .select([
+      "id",
+      "fromAccountId",
+      "toAccountId",
+      "payeeId",
+      "amount",
+      "frequency",
+      "nextRunOn",
+      "endsOn",
+      "reference",
+    ])
+    .where("owner", "=", owner)
+    .where("status", "=", "active")
+    .where("nextRunOn", "<=", date)
+    .orderBy("createdAt")
+    .forUpdate()
+    .$narrowType<{ frequency: StandingOrderView["frequency"] }>()
+    .execute();
   let ran = 0;
   let failed = 0;
   for (const order of due) {
     let result: string;
     try {
-      result = await tx.savepoint(async (inner) => {
-        const sp = inner as unknown as Tx;
-        const inside = { ...ctx, tx: sp };
+      result = await inSavepoint(tx, "scheduled", async () => {
+        const sp = tx;
+        const inside = ctx;
         await lock(
           sp,
           owner,
@@ -534,22 +611,24 @@ async function runScheduled(ctx: Ctx, date: BankDate): Promise<string> {
         const to = order.toAccountId
           ? await accountById(sp, owner, order.toAccountId)
           : null;
-        const [payee] = order.payeeId
-          ? await sp<
-              {
-                id: string;
-                customerId: string;
-                name: string;
-                kind: "person" | "biller";
-                bankCode: string;
-                accountNumber: string;
-                firstPaidOn: BankDate | null;
-                createdOn: BankDate;
-              }[]
-            >`
-              select id, customer_id, name, kind, bank_code, account_number, first_paid_on, created_on
-              from bank.payees where id = ${order.payeeId} and removed_at is null`
-          : [];
+        const payee = order.payeeId
+          ? await sp
+              .selectFrom("bank.payees")
+              .select([
+                "id",
+                "customerId",
+                "name",
+                "kind",
+                "bankCode",
+                "accountNumber",
+                "firstPaidOn",
+                "createdOn",
+              ])
+              .where("id", "=", order.payeeId)
+              .where("removedAt", "is", null)
+              .$narrowType<{ kind: PayeeView["kind"] }>()
+              .executeTakeFirst()
+          : undefined;
         if (!to && !payee) throw new Error("The payee was removed");
         const done = await sendPayment(inside, {
           from,
@@ -590,32 +669,41 @@ async function runScheduled(ctx: Ctx, date: BankDate): Promise<string> {
           : null;
     const ended =
       next === null || (order.endsOn !== null && next > order.endsOn);
-    await tx`
-      update bank.standing_orders set runs = runs + 1, last_result = ${result.slice(0, 200)},
-             next_run_on = ${next ?? order.nextRunOn}, status = ${ended ? "ended" : "active"}
-      where id = ${order.id}`;
+    await tx
+      .updateTable("bank.standing_orders")
+      .set((eb) => ({
+        runs: eb("runs", "+", 1),
+        lastResult: result.slice(0, 200),
+        nextRunOn: next ?? order.nextRunOn,
+        status: ended ? "ended" : "active",
+      }))
+      .where("id", "=", order.id)
+      .execute();
   }
   return `${ran} scheduled payments made, ${failed} failed`;
 }
 
 async function collectLoans(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
-  const due = await tx<
-    {
-      loanId: string;
-      n: number;
-      dueOn: BankDate;
-      principal: number;
-      interest: number;
-      payment: number;
-      status: "due" | "missed";
-    }[]
-  >`
-    select i.loan_id, i.n, i.due_on, i.principal, i.interest, i.payment, i.status
-    from bank.loan_instalments i join bank.loans l on l.id = i.loan_id
-    where i.owner = ${owner} and i.status <> 'paid' and i.due_on <= ${date}
-      and l.status in ('active', 'arrears')
-    order by i.loan_id, i.n`;
+  const due = await tx
+    .selectFrom("bank.loan_instalments as i")
+    .innerJoin("bank.loans as l", "l.id", "i.loanId")
+    .select([
+      "i.loanId",
+      "i.n",
+      "i.dueOn",
+      "i.principal",
+      "i.interest",
+      "i.payment",
+      "i.status",
+    ])
+    .where("i.owner", "=", owner)
+    .where("i.status", "<>", "paid")
+    .where("i.dueOn", "<=", date)
+    .where("l.status", "in", ["active", "arrears"])
+    .orderBy("i.loanId")
+    .orderBy("i.n")
+    .execute();
   let collected = 0;
   let missed = 0;
   const touched = new Set<string>();
@@ -632,9 +720,12 @@ async function collectLoans(ctx: Ctx, date: BankDate): Promise<string> {
     }
     if (instalment.status === "due") {
       missed += 1;
-      await tx`
-        update bank.loan_instalments set status = 'missed'
-        where loan_id = ${loan.id} and n = ${instalment.n}`;
+      await tx
+        .updateTable("bank.loan_instalments")
+        .set({ status: "missed" })
+        .where("loanId", "=", loan.id)
+        .where("n", "=", instalment.n)
+        .execute();
       const fee = ctx.book["fees.lending"].enabled
         ? num(ctx.book, "fees.lending", "late")
         : 0;
@@ -697,19 +788,22 @@ async function collectLoans(ctx: Ctx, date: BankDate): Promise<string> {
 async function accrueInterest(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
   const rate = savingsRate(ctx.book);
-  const savings = await tx<
-    {
-      id: string;
-      number: string;
-      balance: number;
-      interestCarry: number;
-      interestAccrued: number;
-    }[]
-  >`
-    select a.id, a.number, b.credits - b.debits as balance, a.interest_carry, a.interest_accrued
-    from bank.accounts a join bank.account_balances b on b.account_id = a.id
-    where a.owner = ${owner} and a.kind = 'savings' and a.status <> 'closed'
-    order by a.id for update of a`;
+  const savings = await tx
+    .selectFrom("bank.accounts as a")
+    .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+    .select((eb) => [
+      "a.id",
+      "a.number",
+      eb("b.credits", "-", eb.ref("b.debits")).as("balance"),
+      "a.interestCarry",
+      "a.interestAccrued",
+    ])
+    .where("a.owner", "=", owner)
+    .where("a.kind", "=", "savings")
+    .where("a.status", "<>", "closed")
+    .orderBy("a.id")
+    .forUpdate("a")
+    .execute();
   let accrued = 0;
   const pay: { id: string; number: string; amount: number }[] = [];
   const monthEnds = isMonthEnd(date);
@@ -724,10 +818,14 @@ async function accrueInterest(ctx: Ctx, date: BankDate): Promise<string> {
       day.carry !== account.interestCarry ||
       (monthEnds && total > 0)
     ) {
-      await tx`
-        update bank.accounts set interest_carry = ${day.carry},
-               interest_accrued = ${monthEnds ? 0 : total}
-        where id = ${account.id}`;
+      await tx
+        .updateTable("bank.accounts")
+        .set({
+          interestCarry: day.carry,
+          interestAccrued: monthEnds ? 0 : total,
+        })
+        .where("id", "=", account.id)
+        .execute();
     }
   }
   const payable = await gl(tx, owner, GL.interestPayable);
@@ -779,22 +877,27 @@ async function accrueInterest(ctx: Ctx, date: BankDate): Promise<string> {
 
 async function matureTerms(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
-  const due = await tx<
-    {
-      id: string;
-      number: string;
-      customerId: string;
-      rateBps: number;
-      termMonths: number;
-      payoutAccountId: string | null;
-      balance: number;
-    }[]
-  >`
-    select a.id, a.number, a.customer_id, a.rate_bps, a.term_months,
-           a.payout_account_id, b.credits - b.debits as balance
-    from bank.accounts a join bank.account_balances b on b.account_id = a.id
-    where a.owner = ${owner} and a.kind = 'term' and a.status = 'open' and a.matures_on <= ${date}
-    order by a.id for update of a`;
+  const due = await tx
+    .selectFrom("bank.accounts as a")
+    .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+    .select((eb) => [
+      "a.id",
+      "a.number",
+      "a.customerId",
+      "a.rateBps",
+      "a.termMonths",
+      "a.payoutAccountId",
+      eb("b.credits", "-", eb.ref("b.debits")).as("balance"),
+    ])
+    .where("a.owner", "=", owner)
+    .where("a.kind", "=", "term")
+    .where("a.status", "=", "open")
+    .where("a.maturesOn", "<=", date)
+    .orderBy("a.id")
+    .forUpdate("a")
+    // A term deposit is opened with its term (write-customers.ts).
+    .$narrowType<{ termMonths: NotNull }>()
+    .execute();
   let matured = 0;
   for (const term of due) {
     if (!term.payoutAccountId) continue;
@@ -832,7 +935,11 @@ async function matureTerms(ctx: Ctx, date: BankDate): Promise<string> {
       ],
       { entryDate: date, force: true },
     );
-    await tx`update bank.accounts set status = 'closed', closed_on = ${date} where id = ${term.id}`;
+    await tx
+      .updateTable("bank.accounts")
+      .set({ status: "closed", closedOn: date })
+      .where("id", "=", term.id)
+      .execute();
     await notify(tx, owner, {
       customerId: term.customerId,
       kind: "account",
@@ -858,10 +965,19 @@ async function matureTerms(ctx: Ctx, date: BankDate): Promise<string> {
 async function monthStatements(ctx: Ctx, date: BankDate): Promise<string> {
   if (!isMonthEnd(date)) return "Not a month end: no statements";
   const { tx, owner } = ctx;
-  const accounts = await tx<{ id: string }[]>`
-    select id from bank.accounts
-    where owner = ${owner} and kind in ('current', 'savings')
-      and opened_on <= ${date} and (closed_on is null or closed_on >= ${monthStart(date)})`;
+  const accounts = await tx
+    .selectFrom("bank.accounts")
+    .select("id")
+    .where("owner", "=", owner)
+    .where("kind", "in", ["current", "savings"])
+    .where("openedOn", "<=", date)
+    .where((eb) =>
+      eb.or([
+        eb("closedOn", "is", null),
+        eb("closedOn", ">=", monthStart(date)),
+      ]),
+    )
+    .execute();
   for (const account of accounts) {
     await generateStatement(tx, owner, account.id, monthStart(date), date);
   }
@@ -880,16 +996,29 @@ async function monthStatements(ctx: Ctx, date: BankDate): Promise<string> {
 /** Proves the books before the day is closed: balanced and reconciled, or the day does not close. */
 async function closeDay(ctx: Ctx, date: BankDate): Promise<string> {
   const { tx, owner } = ctx;
-  const [totals] = await tx<{ debits: number; credits: number }[]>`
-    select coalesce(sum(debits), 0)::bigint as debits, coalesce(sum(credits), 0)::bigint as credits
-    from bank.account_balances where owner = ${owner}`;
-  const problems = await tx`select 1 from bank.reconcile(${owner}) limit 1`;
-  if (!totals || totals.debits !== totals.credits || problems.length > 0) {
+  const totals = await tx
+    .selectFrom("bank.account_balances")
+    .select((eb) => [
+      sql<number>`coalesce(sum(${eb.ref("debits")}), 0)::bigint`.as("debits"),
+      sql<number>`coalesce(sum(${eb.ref("credits")}), 0)::bigint`.as("credits"),
+    ])
+    .where("owner", "=", owner)
+    .executeTakeFirst();
+  // `bank.reconcile(p_owner) returns table(...)`: a row per account that does not reconcile.
+  const problems = await sql<{
+    one: number;
+  }>`select 1 as one from bank.reconcile(${owner}) limit 1`.execute(tx);
+  if (!totals || totals.debits !== totals.credits || problems.rows.length > 0) {
     throw new Error(`End-of-day ${date}: the books do not reconcile`);
   }
-  await tx`
-    update bank.banks set eod_through = ${date}
-    where owner = ${owner} and (eod_through is null or eod_through < ${date})`;
+  await tx
+    .updateTable("bank.banks")
+    .set({ eodThrough: date })
+    .where("owner", "=", owner)
+    .where((eb) =>
+      eb.or([eb("eodThrough", "is", null), eb("eodThrough", "<", date)]),
+    )
+    .execute();
   await auditIn(
     tx,
     { owner, system: "End-of-day" },

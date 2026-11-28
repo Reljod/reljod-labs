@@ -1,5 +1,5 @@
 import type { Owner } from "@/features/access/domain/owner";
-import { isUuid } from "../../core/db";
+import { isUuid } from "../../core/client";
 import { LimitError, NotFoundError } from "../../core/errors";
 import type { MessageView, SessionSummary } from "../../domain/chat";
 import { LIMITS } from "../../domain/limits";
