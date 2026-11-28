@@ -45,9 +45,6 @@ src/features/canvas/server/workspace.ts
 src/features/client-manager/server/caps.ts
 src/features/client-manager/server/db.ts
 src/features/client-manager/server/repository.ts
-src/features/document-compliance/server/audit.ts
-src/features/document-compliance/server/repository.ts
-src/features/document-compliance/server/rules.ts
 src/features/harness/server/audit.ts
 src/features/harness/server/db.ts
 src/features/harness/server/knowledge/conflict-check.ts
