@@ -1,4 +1,5 @@
 import "server-only";
+import { database, sql } from "@/db";
 import {
   applyChecks,
   type FindingDraft,
@@ -28,7 +29,6 @@ import {
   regulatorReportPlan,
 } from "../../domain/pipelines/drafts";
 import type { Draft } from "../../domain/run";
-import { sql } from "../db";
 import { writeDraftBody } from "./model";
 import {
   type ApprovalOutcome,
@@ -57,39 +57,40 @@ type DraftOutput = { drafts: Draft[]; risk: "low" | "high"; fallback: boolean };
 const period = (ctx: RunContext) => ctx.input.period as string;
 
 const loadPeriod: Executor = async (ctx) => {
-  const db = sql();
+  const db = database();
   const start = periodStart(period(ctx));
   const [employers, totals, remittances] = await Promise.all([
-    db<
-      {
-        id: string;
-        code: string;
-        name: string;
-        status: string;
-        contact_email: string | null;
-      }[]
-    >`
-      select id, code, name, status, contact_email
-      from harness.employers where owner = ${ctx.owner} order by code`,
-    db<{ employer_id: string; total: string }[]>`
-      select s.employer_id,
-             coalesce(sum(l.employee_kyd + l.employer_kyd + l.voluntary_kyd), 0) as total
-      from harness.schedules s
-      left join harness.schedule_lines l on l.schedule_id = s.id and l.owner = s.owner
-      where s.owner = ${ctx.owner} and s.period = ${start}
-      group by s.employer_id`,
-    db<
-      {
-        employer_id: string;
-        amount_kyd: string;
-        received_on: string;
-        reference: string | null;
-      }[]
-    >`
-      select employer_id, amount_kyd, received_on::text as received_on, reference
-      from harness.remittances
-      where owner = ${ctx.owner} and period = ${start}
-      order by received_on`,
+    db
+      .selectFrom("harness.employers")
+      .select(["id", "code", "name", "status", "contact_email"])
+      .where("owner", "=", ctx.owner)
+      .orderBy("code")
+      .execute(),
+    db
+      .selectFrom("harness.schedules as s")
+      .leftJoin("harness.schedule_lines as l", (join) =>
+        join
+          .onRef("l.schedule_id", "=", "s.id")
+          .onRef("l.owner", "=", "s.owner"),
+      )
+      .select((eb) => [
+        "s.employer_id",
+        // A `numeric` sum: the client reads it as a string.
+        sql<string>`coalesce(sum(${eb.ref("l.employee_kyd")} + ${eb.ref("l.employer_kyd")} + ${eb.ref("l.voluntary_kyd")}), 0)`.as(
+          "total",
+        ),
+      ])
+      .where("s.owner", "=", ctx.owner)
+      .where("s.period", "=", start)
+      .groupBy("s.employer_id")
+      .execute(),
+    db
+      .selectFrom("harness.remittances")
+      .select(["employer_id", "amount_kyd", "received_on", "reference"])
+      .where("owner", "=", ctx.owner)
+      .where("period", "=", start)
+      .orderBy("received_on")
+      .execute(),
   ]);
   const totalBy = new Map(
     totals.map((row) => [row.employer_id, Number(row.total)]),
@@ -300,10 +301,13 @@ const file: Executor = async (ctx, deps) => {
     ),
   ];
   if (reportable.length > 0) {
-    const db = sql();
-    await db`
-      update harness.employers set status = 'delinquent'
-      where owner = ${ctx.owner} and id in ${db(reportable)} and status = 'active'`;
+    await database()
+      .updateTable("harness.employers")
+      .set({ status: "delinquent" })
+      .where("owner", "=", ctx.owner)
+      .where("id", "in", reportable)
+      .where("status", "=", "active")
+      .execute();
   }
   const chasers = deps.draft_chasers
     ? outputOf<DraftOutput>(deps, "draft_chasers").drafts.length

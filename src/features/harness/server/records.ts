@@ -1,10 +1,12 @@
 import "server-only";
+import { type Database, database, type Row } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import type {
   EmployerResponse,
   MemberRequestListResponse,
   MemberResponse,
 } from "../domain/api";
+import { isUuid } from "../domain/ids";
 import type {
   Employer,
   EmployerStatus,
@@ -16,13 +18,15 @@ import type {
   Schedule,
   ScheduleStatus,
 } from "../domain/records";
-import { type Db, isUuid, sql } from "./db";
 
 /*
  * Read-only lookups of the plan's records, each scoped to the Owner. The
  * routes under `/api/harness/records`, the Pipelines' own Steps and the MCP
- * server's record tools call these. Dates are selected as text (`::text`)
- * so they stay `YYYY-MM-DD` whatever the driver does with `date`.
+ * server's record tools call these. The client reads `date` columns as
+ * `YYYY-MM-DD`, so no time zone shifts them.
+ *
+ * The status and kind columns are written only by the seed and the
+ * Pipelines, from the unions in `domain/records.ts`.
  */
 
 const LIST_LIMIT = 200;
@@ -30,42 +34,50 @@ const LIST_LIMIT = 200;
 const money = (value: string | number | null) =>
   value === null ? 0 : Number(value);
 
-type EmployerRow = {
-  id: string;
-  code: string;
-  name: string;
-  status: EmployerStatus;
-  joined_on: string | null;
-  contact_email: string | null;
-};
+const EMPLOYER_COLUMNS = [
+  "id",
+  "code",
+  "name",
+  "status",
+  "joined_on",
+  "contact_email",
+] as const;
+
+type EmployerRow = Pick<
+  Row<"harness.employers">,
+  (typeof EMPLOYER_COLUMNS)[number]
+>;
 
 export const employerOf = (row: EmployerRow): Employer => ({
   id: row.id,
   code: row.code,
   name: row.name,
-  status: row.status,
+  status: row.status as EmployerStatus,
   joinedOn: row.joined_on,
   contactEmail: row.contact_email,
 });
 
-type MemberRow = {
-  id: string;
-  employer_id: string | null;
-  member_no: string;
-  full_name: string;
-  date_of_birth: string | null;
-  nationality: string | null;
-  caymanian: boolean;
-  residency_status: string | null;
-  left_cayman_on: string | null;
-  employment_ended_on: string | null;
-  last_contribution_on: string | null;
-  balance_kyd: string;
-  vested: boolean;
-  email: string | null;
-  address: string | null;
-  status: MemberStatus;
-};
+/** The columns `memberOf` reads. */
+const MEMBER_COLUMNS = [
+  "m.id",
+  "m.employer_id",
+  "m.member_no",
+  "m.full_name",
+  "m.date_of_birth",
+  "m.nationality",
+  "m.caymanian",
+  "m.residency_status",
+  "m.left_cayman_on",
+  "m.employment_ended_on",
+  "m.last_contribution_on",
+  "m.balance_kyd",
+  "m.vested",
+  "m.email",
+  "m.address",
+  "m.status",
+] as const;
+
+type MemberRow = Omit<Row<"harness.members">, "owner" | "started_work_on">;
 
 export const memberOf = (row: MemberRow): Member => ({
   id: row.id,
@@ -83,37 +95,33 @@ export const memberOf = (row: MemberRow): Member => ({
   vested: row.vested,
   email: row.email,
   address: row.address,
-  status: row.status,
+  status: row.status as MemberStatus,
 });
 
-/** The columns `memberOf` reads, dates as text. */
-export const MEMBER_COLUMNS = `
-  m.id, m.employer_id, m.member_no, m.full_name,
-  m.date_of_birth::text as date_of_birth, m.nationality, m.caymanian,
-  m.residency_status, m.left_cayman_on::text as left_cayman_on,
-  m.employment_ended_on::text as employment_ended_on,
-  m.last_contribution_on::text as last_contribution_on,
-  m.balance_kyd, m.vested, m.email, m.address, m.status`;
+const members = (db: Database) =>
+  db.selectFrom("harness.members as m").select(MEMBER_COLUMNS);
 
-type RequestRow = {
-  id: string;
-  member_id: string;
-  kind: MemberRequestKind;
-  received_on: string;
-  status: MemberRequestStatus;
-  amount_kyd: string | null;
-  details: Record<string, unknown>;
-  run_id: string | null;
-};
+const REQUEST_COLUMNS = [
+  "r.id",
+  "r.member_id",
+  "r.kind",
+  "r.received_on",
+  "r.status",
+  "r.amount_kyd",
+  "r.details",
+  "r.run_id",
+] as const;
+
+type RequestRow = Omit<Row<"harness.member_requests">, "owner">;
 
 const requestOf = (row: RequestRow): MemberRequest => ({
   id: row.id,
   memberId: row.member_id,
-  kind: row.kind,
+  kind: row.kind as MemberRequestKind,
   receivedOn: row.received_on,
-  status: row.status,
+  status: row.status as MemberRequestStatus,
   amountKyd: row.amount_kyd === null ? null : Number(row.amount_kyd),
-  details: row.details ?? {},
+  details: (row.details ?? {}) as Record<string, unknown>,
   runId: row.run_id,
 });
 
@@ -128,44 +136,48 @@ export async function findMembers(
   owner: Owner,
   filter: { q?: string; employerId?: string | null; limit?: number } = {},
 ): Promise<Member[]> {
-  const db = sql();
   const q = filter.q?.trim().slice(0, 80) ?? "";
   if (filter.employerId && !isUuid(filter.employerId)) return [];
-  const rows = await db.unsafe<MemberRow[]>(
-    `select ${MEMBER_COLUMNS}
-     from harness.members m
-     where m.owner = $1
-       and ($2 = '' or m.full_name ilike $3 or m.member_no ilike $3)
-       and ($4::uuid is null or m.employer_id = $4::uuid)
-     order by m.full_name
-     limit $5`,
-    [
-      owner,
-      q,
-      likeOf(q),
-      filter.employerId ?? null,
-      clampLimit(filter.limit, 50),
-    ],
-  );
+  let query = members(database()).where("m.owner", "=", owner);
+  if (q !== "") {
+    const like = likeOf(q);
+    query = query.where((eb) =>
+      eb.or([
+        eb("m.full_name", "ilike", like),
+        eb("m.member_no", "ilike", like),
+      ]),
+    );
+  }
+  if (filter.employerId)
+    query = query.where("m.employer_id", "=", filter.employerId);
+  const rows = await query
+    .orderBy("m.full_name")
+    .limit(clampLimit(filter.limit, 50))
+    .execute();
   return rows.map(memberOf);
 }
 
 /** A Member by id or number, scoped to the Owner; null when there is none. */
 export async function memberByIdOrNo(
-  db: Db,
+  db: Database,
   owner: Owner,
   idOrMemberNo: string,
 ): Promise<Member | null> {
   const key = idOrMemberNo.trim();
   if (!key) return null;
-  const byId = isUuid(key);
-  const [row] = await db.unsafe<MemberRow[]>(
-    `select ${MEMBER_COLUMNS}
-     from harness.members m
-     where m.owner = $1 and ${byId ? "m.id = $2::uuid" : "upper(m.member_no) = upper($2)"}
-     limit 1`,
-    [owner, key],
-  );
+  const row = await members(db)
+    .where("m.owner", "=", owner)
+    .where((eb) =>
+      isUuid(key)
+        ? eb("m.id", "=", key)
+        : eb(
+            eb.fn("upper", ["m.member_no"]),
+            "=",
+            eb.fn("upper", [eb.val(key)]),
+          ),
+    )
+    .limit(1)
+    .executeTakeFirst();
   return row ? memberOf(row) : null;
 }
 
@@ -174,24 +186,27 @@ export async function getMember(
   owner: Owner,
   idOrMemberNo: string,
 ): Promise<MemberResponse | null> {
-  const db = sql();
+  const db = database();
   const member = await memberByIdOrNo(db, owner, idOrMemberNo);
   if (!member) return null;
-  const [employers, requests] = await Promise.all([
+  const [employer, requests] = await Promise.all([
     member.employerId
-      ? db<EmployerRow[]>`
-          select id, code, name, status, joined_on::text as joined_on, contact_email
-          from harness.employers
-          where owner = ${owner} and id = ${member.employerId}`
-      : Promise.resolve([] as EmployerRow[]),
-    db<RequestRow[]>`
-      select id, member_id, kind, received_on::text as received_on, status,
-             amount_kyd, details, run_id
-      from harness.member_requests
-      where owner = ${owner} and member_id = ${member.id}
-      order by received_on desc, id`,
+      ? db
+          .selectFrom("harness.employers")
+          .select(EMPLOYER_COLUMNS)
+          .where("owner", "=", owner)
+          .where("id", "=", member.employerId)
+          .executeTakeFirst()
+      : Promise.resolve(undefined),
+    db
+      .selectFrom("harness.member_requests as r")
+      .select(REQUEST_COLUMNS)
+      .where("r.owner", "=", owner)
+      .where("r.member_id", "=", member.id)
+      .orderBy("r.received_on", "desc")
+      .orderBy("r.id")
+      .execute(),
   ]);
-  const [employer] = employers;
   return {
     member,
     employer: employer ? employerOf(employer) : null,
@@ -201,29 +216,33 @@ export async function getMember(
 
 /** The plan's Employers, by name. */
 export async function listEmployers(owner: Owner): Promise<Employer[]> {
-  const rows = await sql()<EmployerRow[]>`
-    select id, code, name, status, joined_on::text as joined_on, contact_email
-    from harness.employers
-    where owner = ${owner}
-    order by name`;
+  const rows = await database()
+    .selectFrom("harness.employers")
+    .select(EMPLOYER_COLUMNS)
+    .where("owner", "=", owner)
+    .orderBy("name")
+    .execute();
   return rows.map(employerOf);
 }
 
 /** An Employer by id or code, scoped to the Owner. */
 export async function employerByIdOrCode(
-  db: Db,
+  db: Database,
   owner: Owner,
   idOrCode: string,
 ): Promise<Employer | null> {
   const key = idOrCode.trim();
   if (!key) return null;
-  const [row] = isUuid(key)
-    ? await db<EmployerRow[]>`
-        select id, code, name, status, joined_on::text as joined_on, contact_email
-        from harness.employers where owner = ${owner} and id = ${key}`
-    : await db<EmployerRow[]>`
-        select id, code, name, status, joined_on::text as joined_on, contact_email
-        from harness.employers where owner = ${owner} and upper(code) = upper(${key})`;
+  const row = await db
+    .selectFrom("harness.employers")
+    .select(EMPLOYER_COLUMNS)
+    .where("owner", "=", owner)
+    .where((eb) =>
+      isUuid(key)
+        ? eb("id", "=", key)
+        : eb(eb.fn("upper", ["code"]), "=", eb.fn("upper", [eb.val(key)])),
+    )
+    .executeTakeFirst();
   return row ? employerOf(row) : null;
 }
 
@@ -236,7 +255,7 @@ export async function getEmployer(
   // Schedules wait for the id.
   const key = idOrCode.trim();
   const [employer, early] = await Promise.all([
-    employerByIdOrCode(sql(), owner, key),
+    employerByIdOrCode(database(), owner, key),
     isUuid(key) ? listSchedules(owner, { employerId: key }) : null,
   ]);
   if (!employer) return null;
@@ -247,54 +266,58 @@ export async function getEmployer(
   };
 }
 
-type ScheduleRow = {
-  id: string;
-  employer_id: string;
-  period: string;
-  source_id: string | null;
-  received_on: string | null;
-  status: ScheduleStatus;
-};
-
-type LineRow = {
-  id: string;
-  schedule_id: string;
-  member_no: string;
-  member_name: string;
-  earnings_kyd: string;
-  employee_kyd: string;
-  employer_kyd: string;
-  voluntary_kyd: string;
-};
-
 /** Schedules with their lines, newest month first. `period` is the month's first day (`YYYY-MM-01`). */
 export async function listSchedules(
   owner: Owner,
   filter: { employerId?: string | null; period?: string | null } = {},
 ): Promise<Schedule[]> {
-  const db = sql();
+  const db = database();
   if (filter.employerId && !isUuid(filter.employerId)) return [];
   const period =
     filter.period && /^\d{4}-\d{2}(-01)?$/.test(filter.period)
       ? `${filter.period.slice(0, 7)}-01`
       : null;
-  const schedules = await db<ScheduleRow[]>`
-    select id, employer_id, period::text as period, source_id,
-           received_on::text as received_on, status
-    from harness.schedules
-    where owner = ${owner}
-      ${filter.employerId ? db`and employer_id = ${filter.employerId}` : db``}
-      ${period ? db`and period = ${period}` : db``}
-    order by period desc, employer_id
-    limit ${LIST_LIMIT}`;
+  let query = db
+    .selectFrom("harness.schedules")
+    .select([
+      "id",
+      "employer_id",
+      "period",
+      "source_id",
+      "received_on",
+      "status",
+    ])
+    .where("owner", "=", owner);
+  if (filter.employerId)
+    query = query.where("employer_id", "=", filter.employerId);
+  if (period) query = query.where("period", "=", period);
+  const schedules = await query
+    .orderBy("period", "desc")
+    .orderBy("employer_id")
+    .limit(LIST_LIMIT)
+    .execute();
   if (schedules.length === 0) return [];
-  const lines = await db<LineRow[]>`
-    select id, schedule_id, member_no, member_name, earnings_kyd,
-           employee_kyd, employer_kyd, voluntary_kyd
-    from harness.schedule_lines
-    where owner = ${owner}
-      and schedule_id in ${db(schedules.map((schedule) => schedule.id))}
-    order by member_no, id`;
+  const lines = await db
+    .selectFrom("harness.schedule_lines")
+    .select([
+      "id",
+      "schedule_id",
+      "member_no",
+      "member_name",
+      "earnings_kyd",
+      "employee_kyd",
+      "employer_kyd",
+      "voluntary_kyd",
+    ])
+    .where("owner", "=", owner)
+    .where(
+      "schedule_id",
+      "in",
+      schedules.map((schedule) => schedule.id),
+    )
+    .orderBy("member_no")
+    .orderBy("id")
+    .execute();
   const bySchedule = new Map<string, Schedule["lines"]>();
   for (const line of lines) {
     const list = bySchedule.get(line.schedule_id) ?? [];
@@ -315,7 +338,7 @@ export async function listSchedules(
     period: schedule.period,
     sourceId: schedule.source_id,
     receivedOn: schedule.received_on,
-    status: schedule.status,
+    status: schedule.status as ScheduleStatus,
     lines: bySchedule.get(schedule.id) ?? [],
   }));
 }
@@ -329,22 +352,22 @@ export async function listMemberRequests(
     status?: MemberRequestStatus | null;
   } = {},
 ): Promise<MemberRequestListResponse["requests"]> {
-  const db = sql();
   if (filter.memberId && !isUuid(filter.memberId)) return [];
-  const rows = await db<
-    (RequestRow & { member_no: string; full_name: string })[]
-  >`
-    select r.id, r.member_id, r.kind, r.received_on::text as received_on,
-           r.status, r.amount_kyd, r.details, r.run_id,
-           m.member_no, m.full_name
-    from harness.member_requests r
-    join harness.members m on m.id = r.member_id and m.owner = r.owner
-    where r.owner = ${owner}
-      ${filter.kind ? db`and r.kind = ${filter.kind}` : db``}
-      ${filter.memberId ? db`and r.member_id = ${filter.memberId}` : db``}
-      ${filter.status ? db`and r.status = ${filter.status}` : db``}
-    order by r.received_on desc, r.id
-    limit ${LIST_LIMIT}`;
+  let query = database()
+    .selectFrom("harness.member_requests as r")
+    .innerJoin("harness.members as m", (join) =>
+      join.onRef("m.id", "=", "r.member_id").onRef("m.owner", "=", "r.owner"),
+    )
+    .select([...REQUEST_COLUMNS, "m.member_no", "m.full_name"])
+    .where("r.owner", "=", owner);
+  if (filter.kind) query = query.where("r.kind", "=", filter.kind);
+  if (filter.memberId) query = query.where("r.member_id", "=", filter.memberId);
+  if (filter.status) query = query.where("r.status", "=", filter.status);
+  const rows = await query
+    .orderBy("r.received_on", "desc")
+    .orderBy("r.id")
+    .limit(LIST_LIMIT)
+    .execute();
   return rows.map((row) => ({
     ...requestOf(row),
     member: { memberNo: row.member_no, fullName: row.full_name },

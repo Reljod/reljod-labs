@@ -1,8 +1,9 @@
 import "server-only";
+import { type Database, jsonb, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import type { Owner } from "@/features/access/domain/owner";
 import { isoOf, periodStart } from "../../domain/pipelines/dates";
 import { buildSeedBook } from "../../domain/pipelines/seed-data";
-import type { Db } from "../db";
 
 /**
  * Seeds a new Workspace's records: the Employers, Members, Schedules,
@@ -19,11 +20,12 @@ import type { Db } from "../db";
  * on). Needs migration
  * `20261117130000_harness_pipelines.sql` (`members.started_work_on`).
  */
-export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
+export async function seedRecords(tx: Database, owner: Owner): Promise<void> {
   const book = buildSeedBook(isoOf(new Date()));
 
-  await tx`
-    insert into harness.employers ${tx(
+  await tx
+    .insertInto("harness.employers")
+    .values(
       book.employers.map((employer) => ({
         owner,
         code: employer.code,
@@ -32,14 +34,19 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
         joined_on: employer.joinedOn,
         contact_email: employer.contactEmail,
       })),
-    )}
-    on conflict (owner, code) do nothing`;
-  const employers = await tx<{ id: string; code: string }[]>`
-    select id, code from harness.employers where owner = ${owner}`;
+    )
+    .onConflict((oc) => oc.columns(["owner", "code"]).doNothing())
+    .execute();
+  const employers = await tx
+    .selectFrom("harness.employers")
+    .select(["id", "code"])
+    .where("owner", "=", owner)
+    .execute();
   const employerId = new Map(employers.map((row) => [row.code, row.id]));
 
-  await tx`
-    insert into harness.members ${tx(
+  await tx
+    .insertInto("harness.members")
+    .values(
       book.members.map((member) => ({
         owner,
         employer_id: member.employerCode
@@ -61,17 +68,20 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
         address: member.address,
         status: member.status,
       })),
-    )}
-    on conflict (owner, member_no) do nothing`;
+    )
+    .onConflict((oc) => oc.columns(["owner", "member_no"]).doNothing())
+    .execute();
 
-  const [{ count } = { count: 0 }] = await tx<{ count: number }[]>`
-    select count(*)::int as count from harness.schedules where owner = ${owner}`;
-  if (count > 0) return;
+  const counted = await tx
+    .selectFrom("harness.schedules")
+    .select(sql<number>`count(*)::int`.as("count"))
+    .where("owner", "=", owner)
+    .executeTakeFirst();
+  if ((counted?.count ?? 0) > 0) return;
 
-  const schedules = await tx<
-    { id: string; employer_id: string; period: string }[]
-  >`
-    insert into harness.schedules ${tx(
+  const schedules = await tx
+    .insertInto("harness.schedules")
+    .values(
       book.schedules.map((schedule) => ({
         owner,
         employer_id: employerId.get(schedule.employerCode) as string,
@@ -79,8 +89,10 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
         received_on: schedule.receivedOn,
         status: schedule.status,
       })),
-    )}
-    returning id, employer_id, period::text as period`;
+    )
+    // `date` reads back as YYYY-MM-DD, as `period::text` did.
+    .returning(["id", "employer_id", "period"])
+    .execute();
   const scheduleId = new Map(
     schedules.map((row) => [`${row.employer_id}/${row.period}`, row.id]),
   );
@@ -102,11 +114,12 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
       : [];
   });
   if (lines.length > 0) {
-    await tx`insert into harness.schedule_lines ${tx(lines)}`;
+    await tx.insertInto("harness.schedule_lines").values(lines).execute();
   }
 
-  await tx`
-    insert into harness.remittances ${tx(
+  await tx
+    .insertInto("harness.remittances")
+    .values(
       book.remittances.map((remittance) => ({
         owner,
         employer_id: employerId.get(remittance.employerCode) as string,
@@ -115,12 +128,19 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
         received_on: remittance.receivedOn,
         reference: remittance.reference,
       })),
-    )}`;
+    )
+    .execute();
 
-  const members = await tx<{ id: string; member_no: string }[]>`
-    select id, member_no from harness.members
-    where owner = ${owner}
-      and member_no in ${tx(book.requests.map((request) => request.memberNo))}`;
+  const members = await tx
+    .selectFrom("harness.members")
+    .select(["id", "member_no"])
+    .where("owner", "=", owner)
+    .where(
+      "member_no",
+      "in",
+      book.requests.map((request) => request.memberNo),
+    )
+    .execute();
   const memberId = new Map(members.map((row) => [row.member_no, row.id]));
   const requests = book.requests.flatMap((request) => {
     const id = memberId.get(request.memberNo);
@@ -133,12 +153,12 @@ export async function seedRecords(tx: Db, owner: Owner): Promise<void> {
             received_on: request.receivedOn,
             status: request.status,
             amount_kyd: request.amountKyd,
-            details: tx.json(request.details as never),
+            details: jsonb(request.details as Json),
           },
         ]
       : [];
   });
   if (requests.length > 0) {
-    await tx`insert into harness.member_requests ${tx(requests)}`;
+    await tx.insertInto("harness.member_requests").values(requests).execute();
   }
 }

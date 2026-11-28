@@ -15,6 +15,7 @@ import {
   type SourceUploadUrlResponse,
 } from "../../domain/api";
 import type { AuditUsage } from "../../domain/audit";
+import { isUuid } from "../../domain/ids";
 import {
   type ConflictView,
   type PassageHit,
@@ -36,7 +37,6 @@ import {
   splitSource,
 } from "../../domain/knowledge/split";
 import { LIMITS } from "../../domain/limits";
-import { isUuid } from "../db";
 import { assertCan, SourceChangedError, UnreadableError } from "../errors";
 import type {
   Actor,

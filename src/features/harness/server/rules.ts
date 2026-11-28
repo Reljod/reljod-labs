@@ -1,4 +1,7 @@
 import "server-only";
+import type { InferResult } from "kysely";
+import { type Database, database, jsonb, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import type { Owner } from "@/features/access/domain/owner";
 import { NotFoundError } from "@/platform/errors";
 import type { PipelineId } from "../domain/pipeline";
@@ -27,8 +30,8 @@ import {
   sameRuleState,
 } from "../domain/skills/versions";
 import { auditIn } from "./audit";
-import { type Db, jsonb, sql } from "./db";
 import type { RuleRepository } from "./ports";
+import { iso } from "./time";
 
 /*
  * Rules are data (ADR 0015): `RULE_SPECS` are the Defaults and
@@ -37,31 +40,38 @@ import type { RuleRepository } from "./ports";
  * What an edit may say is the Rules service's; this is the SQL.
  */
 
-type RuleRow = {
-  rule_id: string;
-  version: number;
-  enabled: boolean;
-  params: RuleParams;
-  outcome: Outcome;
-  effective_from: string;
-  saved_by: string;
-  saved_by_name: string;
-  note: string | null;
-  created_at: Date;
-};
+/**
+ * The saved Versions with who saved them. `effective_from` is a `date`, which
+ * the client reads as `YYYY-MM-DD`, so no time zone shifts it.
+ */
+const versionsQuery = (db: Database) =>
+  db
+    .selectFrom("harness.rule_versions as rv")
+    .innerJoin("harness.staff as st", "st.id", "rv.saved_by")
+    .select([
+      "rv.rule_id",
+      "rv.version",
+      "rv.enabled",
+      "rv.params",
+      "rv.outcome",
+      "rv.effective_from",
+      "rv.saved_by",
+      "st.name as saved_by_name",
+      "rv.note",
+      "rv.created_at",
+    ]);
 
-/** The columns every read takes; `effective_from` as text so it is not shifted by a time zone. */
-const COLUMNS = (db: Db) => db`
-  rv.rule_id, rv.version, rv.enabled, rv.params, rv.outcome,
-  to_char(rv.effective_from, 'YYYY-MM-DD') as effective_from,
-  rv.saved_by, st.name as saved_by_name, rv.note, rv.created_at`;
+type RuleRow = InferResult<ReturnType<typeof versionsQuery>>[number];
+
+// `params` and `outcome` are written only by saveVersion, from a RuleState.
+const paramsOf = (row: RuleRow) => (row.params ?? {}) as RuleParams;
 
 const stateOf = (spec: RuleSpec, row: RuleRow): RuleState =>
   resolveRuleState(spec, {
     version: row.version,
     enabled: row.enabled,
-    params: row.params ?? {},
-    outcome: row.outcome,
+    params: paramsOf(row),
+    outcome: row.outcome as Outcome,
     effectiveFrom: row.effective_from,
   });
 
@@ -74,8 +84,8 @@ function specOf(ruleId: string): RuleSpec {
 const savedOf = (row: RuleRow): SavedRuleVersion => ({
   version: row.version,
   enabled: row.enabled,
-  params: row.params ?? {},
-  outcome: row.outcome,
+  params: paramsOf(row),
+  outcome: row.outcome as Outcome,
   effectiveFrom: row.effective_from,
 });
 
@@ -98,22 +108,22 @@ function viewOf(
     scheduled: nextScheduledRuleState(spec, saved, today),
     edited: row ? !sameRuleState(spec, state, defaultRuleState(spec)) : false,
     savedBy: row ? { id: row.saved_by, name: row.saved_by_name } : null,
-    savedAt: row ? row.created_at.toISOString() : null,
+    savedAt: row ? iso(row.created_at) : null,
   };
 }
 
 /** Every saved Version of the given Rules, newest first per Rule, in one query. */
 async function allRows(
-  db: Db,
+  db: Database,
   owner: Owner,
   ruleIds: string[],
 ): Promise<Map<string, RuleRow[]>> {
-  const rows = await db<RuleRow[]>`
-    select ${COLUMNS(db)}
-    from harness.rule_versions rv
-    join harness.staff st on st.id = rv.saved_by
-    where rv.owner = ${owner} and rv.rule_id in ${db(ruleIds)}
-    order by rv.rule_id, rv.version desc`;
+  const rows = await versionsQuery(db)
+    .where("rv.owner", "=", owner)
+    .where("rv.rule_id", "in", ruleIds)
+    .orderBy("rv.rule_id")
+    .orderBy("rv.version", "desc")
+    .execute();
   const byRule = new Map<string, RuleRow[]>();
   for (const row of rows) {
     const list = byRule.get(row.rule_id) ?? [];
@@ -124,16 +134,15 @@ async function allRows(
 }
 
 async function versionRows(
-  db: Db,
+  db: Database,
   owner: Owner,
   ruleId: string,
 ): Promise<RuleRow[]> {
-  return db<RuleRow[]>`
-    select ${COLUMNS(db)}
-    from harness.rule_versions rv
-    join harness.staff st on st.id = rv.saved_by
-    where rv.owner = ${owner} and rv.rule_id = ${ruleId}
-    order by rv.version desc`;
+  return versionsQuery(db)
+    .where("rv.owner", "=", owner)
+    .where("rv.rule_id", "=", ruleId)
+    .orderBy("rv.version", "desc")
+    .execute();
 }
 
 /** Every Rule as the Workspace has it now (latest Version, and the one in force today), in spec order; one Pipeline's when given. */
@@ -146,7 +155,7 @@ export async function listRules(
   );
   if (specs.length === 0) return [];
   const rows = await allRows(
-    sql(),
+    database(),
     owner,
     specs.map((spec) => spec.id),
   );
@@ -171,7 +180,7 @@ async function ruleStatesAsOf(
     (spec) => spec.id,
   );
   if (ids.length === 0) return {};
-  const rows = await allRows(sql(), owner, ids);
+  const rows = await allRows(database(), owner, ids);
   const saved: Record<string, SavedRuleVersion[]> = {};
   for (const [ruleId, list] of rows) saved[ruleId] = list.map(savedOf);
   return resolveRuleStatesAsOf(pipelineId, saved, asOf);
@@ -183,13 +192,13 @@ export const ruleRepository: RuleRepository = {
 
   async history(owner, ruleId): Promise<RuleVersion[]> {
     const spec = specOf(ruleId);
-    const rows = await versionRows(sql(), owner, spec.id);
+    const rows = await versionRows(database(), owner, spec.id);
     return rows.map((row) => ({
       ...stateOf(spec, row),
       ruleId: spec.id,
       savedBy: { id: row.saved_by, name: row.saved_by_name },
       note: row.note,
-      createdAt: row.created_at.toISOString(),
+      createdAt: iso(row.created_at),
     }));
   },
 
@@ -200,29 +209,39 @@ export const ruleRepository: RuleRepository = {
    */
   async saveVersion(owner, ruleId, staffId, plan) {
     const spec = specOf(ruleId);
-    const versions = await sql().begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`harness:rule:${owner}:${spec.id}`}, 0))`;
-      const rows = await versionRows(tx, owner, spec.id);
-      const latest = latestOf(rows);
-      const decided = plan({
-        current: latest ? stateOf(spec, latest) : defaultRuleState(spec),
-        versions: rows.map((row) => ({
-          ...stateOf(spec, row),
-          version: row.version,
-        })),
+    const versions = await database()
+      .transaction()
+      .execute(async (tx) => {
+        await sql`select pg_advisory_xact_lock(hashtextextended(${`harness:rule:${owner}:${spec.id}`}, 0))`.execute(
+          tx,
+        );
+        const rows = await versionRows(tx, owner, spec.id);
+        const latest = latestOf(rows);
+        const decided = plan({
+          current: latest ? stateOf(spec, latest) : defaultRuleState(spec),
+          versions: rows.map((row) => ({
+            ...stateOf(spec, row),
+            version: row.version,
+          })),
+        });
+        const version = nextVersion(rows.map((row) => row.version));
+        await tx
+          .insertInto("harness.rule_versions")
+          .values({
+            owner,
+            rule_id: spec.id,
+            version,
+            enabled: decided.state.enabled,
+            params: jsonb(decided.state.params as Json),
+            outcome: decided.state.outcome,
+            effective_from: sql<string>`${decided.state.effectiveFrom}::date`,
+            saved_by: staffId,
+            note: decided.note,
+          })
+          .execute();
+        await auditIn(tx, decided.event(version));
+        return versionRows(tx, owner, spec.id);
       });
-      const version = nextVersion(rows.map((row) => row.version));
-      await tx`
-        insert into harness.rule_versions
-          (owner, rule_id, version, enabled, params, outcome, effective_from, saved_by, note)
-        values (
-          ${owner}, ${spec.id}, ${version}, ${decided.state.enabled},
-          ${jsonb(tx, decided.state.params)}, ${decided.state.outcome},
-          ${decided.state.effectiveFrom}::date, ${staffId}, ${decided.note}
-        )`;
-      await auditIn(tx, decided.event(version));
-      return versionRows(tx, owner, spec.id);
-    });
     return viewOf(spec, latestOf(versions), versions);
   },
 };

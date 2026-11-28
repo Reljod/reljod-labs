@@ -1,5 +1,6 @@
 import "server-only";
 import { generateText, Output } from "ai";
+import { database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import type { AuditUsage } from "../../domain/audit";
 import type { Resolution } from "../../domain/knowledge";
@@ -15,7 +16,6 @@ import {
   verdictSchema,
 } from "../../domain/knowledge/conflicts";
 import { LIMITS } from "../../domain/limits";
-import { sql } from "../db";
 import { env } from "../env";
 import { stepModel, toVector, usageOf } from "../llm";
 import { type HitRow, hitOf } from "./views";
@@ -28,7 +28,7 @@ import { type HitRow, hitOf } from "./views";
  * superseded: the caller records what is found, and a person settles it.
  */
 
-/** New Passages checked at once. The pool holds four connections. */
+/** New Passages checked at once. The shared pool holds six connections. */
 const CONCURRENCY = 3;
 const NEIGHBOURS = 8;
 
@@ -66,9 +66,12 @@ async function neighboursOf(
   passage: CheckedPassage,
 ): Promise<{ neighbour: Neighbour; hit: ReturnType<typeof hitOf> }[]> {
   const vector = passage.embedding ? toVector(passage.embedding) : null;
-  const rows = await sql()<HitRow[]>`
+  // A SQL function (`returns table`), typed from what it returns.
+  const { rows } = await sql<HitRow>`
     select * from harness.search_passages(
-      ${owner}, ${queryOf(passage)}, ${vector}::extensions.vector, ${NEIGHBOURS})`;
+      ${owner}, ${queryOf(passage)}, ${vector}::extensions.vector, ${NEIGHBOURS})`.execute(
+    database(),
+  );
   return rows.map((row) => {
     const hit = hitOf(row);
     return {

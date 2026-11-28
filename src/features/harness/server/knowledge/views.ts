@@ -1,5 +1,8 @@
 import "server-only";
+import type { InferResult } from "kysely";
+import { type Database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
+import { isUuid } from "../../domain/ids";
 import type {
   ConflictSide,
   ConflictView,
@@ -10,36 +13,80 @@ import type {
   SourceStatus,
   SourceView,
 } from "../../domain/knowledge";
-import { type Db, isUuid } from "../db";
+import { iso, isoOrNull } from "../time";
 
-/** Reads of the Knowledge base's tables and how a row becomes what the API answers. Every read takes the Owner. */
+/**
+ * Reads of the Knowledge base's tables and how a row becomes what the API
+ * answers. Every read takes the Owner. The kind, status and Resolution
+ * columns are written only from their domain unions. `date` columns read as
+ * `YYYY-MM-DD`, so no time zone shifts them.
+ */
 
 // Sources ------------------------------------------------------------------------
 
-type SourceRow = {
-  id: string;
-  title: string;
-  kind: SourceKind;
-  bytes: number;
-  is_seed: boolean;
-  status: SourceStatus;
-  error: string | null;
-  added_by: string | null;
-  added_by_name: string | null;
-  session_id: string | null;
-  document_date: string | null;
-  passages: number;
-  open_conflicts: number;
-  created_at: Date;
-};
+const sources = (db: Database) =>
+  db
+    .selectFrom("harness.sources as s")
+    .leftJoin("harness.staff as st", "st.id", "s.added_by")
+    .select((eb) => [
+      "s.id",
+      "s.title",
+      "s.kind",
+      "s.bytes",
+      "s.is_seed",
+      "s.status",
+      "s.error",
+      "s.added_by",
+      "st.name as added_by_name",
+      "s.session_id",
+      "s.document_date",
+      eb
+        .selectFrom("harness.passages as p")
+        .select(sql<number>`count(*)::int`.as("n"))
+        .whereRef("p.source_id", "=", "s.id")
+        .as("passages"),
+      eb
+        .selectFrom("harness.conflicts as c")
+        .innerJoin("harness.passages as p", (join) =>
+          join.on((on) =>
+            on("p.id", "in", [
+              on.ref("c.new_passage_id"),
+              on.ref("c.old_passage_id"),
+            ]),
+          ),
+        )
+        .select((c) =>
+          sql<number>`count(distinct ${c.ref("c.id")})::int`.as("n"),
+        )
+        .whereRef("p.source_id", "=", "s.id")
+        .where("c.status", "=", "open")
+        .where((c) =>
+          c.exists(
+            c
+              .selectFrom("harness.passages as cp")
+              .innerJoin("harness.sources as cs", "cs.id", "cp.source_id")
+              .select(sql<number>`1`.as("one"))
+              .where("cp.id", "in", [
+                c.ref("c.new_passage_id"),
+                c.ref("c.old_passage_id"),
+              ])
+              .whereRef("cp.id", "<>", "p.id")
+              .where("cs.deleted_at", "is", null),
+          ),
+        )
+        .as("open_conflicts"),
+      "s.created_at",
+    ]);
+
+type SourceRow = InferResult<ReturnType<typeof sources>>[number];
 
 const sourceOf = (row: SourceRow): SourceView => ({
   id: row.id,
   title: row.title,
-  kind: row.kind,
+  kind: row.kind as SourceKind,
   bytes: Number(row.bytes),
   isSeed: row.is_seed,
-  status: row.status,
+  status: row.status as SourceStatus,
   error: row.error,
   addedBy:
     row.added_by && row.added_by_name
@@ -47,9 +94,10 @@ const sourceOf = (row: SourceRow): SourceView => ({
       : null,
   sessionId: row.session_id,
   documentDate: row.document_date,
-  passages: row.passages,
-  openConflicts: row.open_conflicts,
-  createdAt: row.created_at.toISOString(),
+  // A count is never null; the types say a scalar subquery may be.
+  passages: row.passages ?? 0,
+  openConflicts: row.open_conflicts ?? 0,
+  createdAt: iso(row.created_at),
 });
 
 /** A read for longer than this is a read that died: it is failed so it can be tried again. */
@@ -57,39 +105,25 @@ export const STALE_READING_MINUTES = 3;
 
 /** The Owner's Sources, newest first and seed Sources after; or just one, by id. */
 export async function loadSources(
-  db: Db,
+  db: Database,
   owner: Owner,
   id?: string,
 ): Promise<SourceView[]> {
   if (id !== undefined && !isUuid(id)) return [];
-  const rows = await db<SourceRow[]>`
-    select s.id, s.title, s.kind, s.bytes, s.is_seed, s.status, s.error,
-           s.added_by, st.name as added_by_name, s.session_id,
-           to_char(s.document_date, 'YYYY-MM-DD') as document_date,
-           (select count(*)::int from harness.passages p
-             where p.source_id = s.id) as passages,
-           (select count(distinct c.id)::int
-              from harness.conflicts c
-              join harness.passages p
-                on p.id in (c.new_passage_id, c.old_passage_id)
-             where p.source_id = s.id and c.status = 'open'
-               and exists (
-                 select 1 from harness.passages cp
-                 join harness.sources cs on cs.id = cp.source_id
-                 where cp.id in (c.new_passage_id, c.old_passage_id)
-                   and cp.id <> p.id and cs.deleted_at is null
-               )) as open_conflicts,
-           s.created_at
-    from harness.sources s
-    left join harness.staff st on st.id = s.added_by
-    where s.owner = ${owner} and s.deleted_at is null
-      ${id !== undefined ? db`and s.id = ${id}` : db``}
-    order by s.is_seed, s.created_at desc, s.title`;
+  let query = sources(db)
+    .where("s.owner", "=", owner)
+    .where("s.deleted_at", "is", null);
+  if (id !== undefined) query = query.where("s.id", "=", id);
+  const rows = await query
+    .orderBy("s.is_seed")
+    .orderBy("s.created_at", "desc")
+    .orderBy("s.title")
+    .execute();
   return rows.map(sourceOf);
 }
 
 export async function loadSource(
-  db: Db,
+  db: Database,
   owner: Owner,
   id: string,
 ): Promise<SourceView | null> {
@@ -98,31 +132,37 @@ export async function loadSource(
 
 // Passages -----------------------------------------------------------------------
 
-type PassageRow = {
-  id: number;
-  source_id: string;
-  ordinal: number;
-  heading: string | null;
-  body: string;
-  superseded_by: number | null;
-  superseded_at: Date | null;
-};
-
 export async function loadPassages(
-  db: Db,
+  db: Database,
   owner: Owner,
   sourceId: string,
 ): Promise<Passage[]> {
   if (!isUuid(sourceId)) return [];
-  const rows = await db<PassageRow[]>`
-    select id, source_id, ordinal, heading, body, superseded_by, superseded_at
-    from harness.passages
-    where owner = ${owner} and source_id = ${sourceId}
-      and exists (
-        select 1 from harness.sources s
-        where s.id = ${sourceId} and s.owner = ${owner} and s.deleted_at is null
-      )
-    order by ordinal`;
+  const rows = await db
+    .selectFrom("harness.passages")
+    .select([
+      "id",
+      "source_id",
+      "ordinal",
+      "heading",
+      "body",
+      "superseded_by",
+      "superseded_at",
+    ])
+    .where("owner", "=", owner)
+    .where("source_id", "=", sourceId)
+    .where((eb) =>
+      eb.exists(
+        eb
+          .selectFrom("harness.sources as s")
+          .select(sql<number>`1`.as("one"))
+          .where("s.id", "=", sourceId)
+          .where("s.owner", "=", owner)
+          .where("s.deleted_at", "is", null),
+      ),
+    )
+    .orderBy("ordinal")
+    .execute();
   return rows.map((row) => ({
     id: row.id,
     sourceId: row.source_id,
@@ -130,16 +170,21 @@ export async function loadPassages(
     heading: row.heading,
     body: row.body,
     supersededBy: row.superseded_by,
-    supersededAt: row.superseded_at ? row.superseded_at.toISOString() : null,
+    supersededAt: isoOrNull(row.superseded_at),
   }));
 }
 
+/**
+ * A row of `harness.search_passages(...)` (and of the Conflict check's
+ * neighbour search), typed from the function's `returns table`: bigint as a
+ * number, `date` as `YYYY-MM-DD`, `double precision` and `real` as numbers.
+ */
 export type HitRow = {
   passage_id: number;
   source_id: string;
   source_title: string;
-  source_kind: SourceKind;
-  document_date: Date | string | null;
+  source_kind: string;
+  document_date: string | null;
   ordinal: number;
   heading: string | null;
   body: string;
@@ -149,20 +194,13 @@ export type HitRow = {
   conflict_open: boolean;
 };
 
-const dateOnly = (value: Date | string | null): string | null => {
-  if (value === null) return null;
-  // postgres.js reads a `date` as a Date at UTC midnight.
-  return typeof value === "string"
-    ? value.slice(0, 10)
-    : value.toISOString().slice(0, 10);
-};
-
 export const hitOf = (row: HitRow): PassageHit => ({
   passageId: Number(row.passage_id),
   sourceId: row.source_id,
   sourceTitle: row.source_title,
-  sourceKind: row.source_kind,
-  documentDate: dateOnly(row.document_date),
+  sourceKind: row.source_kind as SourceKind,
+  documentDate:
+    row.document_date === null ? null : row.document_date.slice(0, 10),
   ordinal: row.ordinal,
   heading: row.heading,
   body: row.body,
@@ -174,30 +212,40 @@ export const hitOf = (row: HitRow): PassageHit => ({
 
 // Conflicts ----------------------------------------------------------------------
 
-type ConflictRow = {
-  id: string;
-  summary: string;
-  proposal: Resolution;
-  reasoning: string | null;
-  status: "open" | "resolved";
-  resolution: Resolution | null;
-  decided_by: string | null;
-  decided_by_name: string | null;
-  decided_at: Date | null;
-  created_at: Date;
-  n_id: number;
-  n_source: string;
-  n_title: string;
-  n_date: string | null;
-  n_heading: string | null;
-  n_body: string;
-  o_id: number;
-  o_source: string;
-  o_title: string;
-  o_date: string | null;
-  o_heading: string | null;
-  o_body: string;
-};
+const conflicts = (db: Database) =>
+  db
+    .selectFrom("harness.conflicts as c")
+    .innerJoin("harness.passages as np", "np.id", "c.new_passage_id")
+    .innerJoin("harness.sources as ns", "ns.id", "np.source_id")
+    .innerJoin("harness.passages as op", "op.id", "c.old_passage_id")
+    .innerJoin("harness.sources as os", "os.id", "op.source_id")
+    .leftJoin("harness.staff as st", "st.id", "c.decided_by")
+    .select([
+      "c.id",
+      "c.summary",
+      "c.proposal",
+      "c.reasoning",
+      "c.status",
+      "c.resolution",
+      "c.decided_by",
+      "st.name as decided_by_name",
+      "c.decided_at",
+      "c.created_at",
+      "np.id as n_id",
+      "np.source_id as n_source",
+      "ns.title as n_title",
+      "ns.document_date as n_date",
+      "np.heading as n_heading",
+      "np.body as n_body",
+      "op.id as o_id",
+      "op.source_id as o_source",
+      "os.title as o_title",
+      "os.document_date as o_date",
+      "op.heading as o_heading",
+      "op.body as o_body",
+    ]);
+
+type ConflictRow = InferResult<ReturnType<typeof conflicts>>[number];
 
 const sideOf = (
   passage: [number, string, string, string | null, string | null, string],
@@ -229,21 +277,21 @@ const conflictOf = (row: ConflictRow): ConflictView => ({
     row.o_body,
   ]),
   summary: row.summary,
-  proposal: row.proposal,
+  proposal: row.proposal as Resolution,
   reasoning: row.reasoning,
-  status: row.status,
-  resolution: row.resolution,
+  status: row.status as ConflictView["status"],
+  resolution: row.resolution as Resolution | null,
   decidedBy:
     row.decided_by && row.decided_by_name
       ? { id: row.decided_by, name: row.decided_by_name }
       : null,
-  decidedAt: row.decided_at ? row.decided_at.toISOString() : null,
-  createdAt: row.created_at.toISOString(),
+  decidedAt: isoOrNull(row.decided_at),
+  createdAt: iso(row.created_at),
 });
 
 /** The Owner's Conflicts, open first then newest; or one by id; or those that touch one Source. */
 export async function loadConflicts(
-  db: Db,
+  db: Database,
   owner: Owner,
   filter: {
     id?: string;
@@ -253,30 +301,24 @@ export async function loadConflicts(
 ): Promise<ConflictView[]> {
   if (filter.id !== undefined && !isUuid(filter.id)) return [];
   if (filter.sourceId !== undefined && !isUuid(filter.sourceId)) return [];
-  const rows = await db<ConflictRow[]>`
-    select c.id, c.summary, c.proposal, c.reasoning, c.status, c.resolution,
-           c.decided_by, st.name as decided_by_name, c.decided_at, c.created_at,
-           np.id as n_id, np.source_id as n_source, ns.title as n_title,
-           to_char(ns.document_date, 'YYYY-MM-DD') as n_date,
-           np.heading as n_heading, np.body as n_body,
-           op.id as o_id, op.source_id as o_source, os.title as o_title,
-           to_char(os.document_date, 'YYYY-MM-DD') as o_date,
-           op.heading as o_heading, op.body as o_body
-    from harness.conflicts c
-    join harness.passages np on np.id = c.new_passage_id
-    join harness.sources ns on ns.id = np.source_id
-    join harness.passages op on op.id = c.old_passage_id
-    join harness.sources os on os.id = op.source_id
-    left join harness.staff st on st.id = c.decided_by
-    where c.owner = ${owner}
-      and ns.deleted_at is null and os.deleted_at is null
-      ${filter.id !== undefined ? db`and c.id = ${filter.id}` : db``}
-      ${filter.status ? db`and c.status = ${filter.status}` : db``}
-      ${
-        filter.sourceId !== undefined
-          ? db`and (np.source_id = ${filter.sourceId} or op.source_id = ${filter.sourceId})`
-          : db``
-      }
-    order by (c.status = 'open') desc, c.created_at desc, c.id`;
+  const { id, status, sourceId } = filter;
+  let query = conflicts(db)
+    .where("c.owner", "=", owner)
+    .where("ns.deleted_at", "is", null)
+    .where("os.deleted_at", "is", null);
+  if (id !== undefined) query = query.where("c.id", "=", id);
+  if (status) query = query.where("c.status", "=", status);
+  if (sourceId !== undefined)
+    query = query.where((eb) =>
+      eb.or([
+        eb("np.source_id", "=", sourceId),
+        eb("op.source_id", "=", sourceId),
+      ]),
+    );
+  const rows = await query
+    .orderBy((eb) => eb("c.status", "=", "open"), "desc")
+    .orderBy("c.created_at", "desc")
+    .orderBy("c.id")
+    .execute();
   return rows.map(conflictOf);
 }

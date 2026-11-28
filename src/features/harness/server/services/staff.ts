@@ -1,8 +1,8 @@
 import "server-only";
 import type { Owner } from "@/features/access/domain/owner";
 import { NotFoundError } from "@/platform/errors";
+import { isUuid } from "../../domain/ids";
 import { defaultStaff, type Staff } from "../../domain/staff";
-import { isUuid } from "../db";
 import type { AuditLog, WorkspaceRepository } from "../ports";
 
 const STAFF_TTL_MS = 60_000;
