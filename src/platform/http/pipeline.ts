@@ -1,5 +1,5 @@
 import "server-only";
-import { dbStats } from "@/server/postgres";
+import { dbStats } from "@/server/db-stats";
 import { modeOf, type RequestMode } from "../request/mode";
 import { failure, json, noContent } from "./respond";
 

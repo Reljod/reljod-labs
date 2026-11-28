@@ -10,7 +10,6 @@ e2e/global-teardown.ts
 e2e/name-extraction.spec.ts
 e2e/process-transfer.spec.ts
 scripts/seed-casework.mts
-src/app/api/bench/db-stats/route.ts
 src/features/access/server/db.ts
 src/features/access/server/mcp-tokens.ts
 src/features/access/server/repository.ts
@@ -94,6 +93,4 @@ src/features/switchboard/server/rules.ts
 src/features/switchboard/server/services/calls.ts
 src/features/switchboard/server/store.ts
 src/features/switchboard/server/wrapup-store.ts
-src/platform/http/pipeline.ts
 src/platform/rate/limiter.ts
-src/server/postgres.ts

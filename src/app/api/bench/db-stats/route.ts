@@ -1,5 +1,5 @@
 import { connection } from "next/server";
-import { dbStats } from "@/server/postgres";
+import { dbStats } from "@/server/db-stats";
 
 /**
  * The process's running count of SQL statements, for `scripts/bench-api.mts`.

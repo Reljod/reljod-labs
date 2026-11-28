@@ -211,11 +211,13 @@ const sources = git(
 )
   .split("\n")
   // src/db is the typed client itself; it is built on the shared pool.
+  // src/server/postgres.ts is that pool (postgres.js by definition).
   .filter(
     (p) =>
       /\.(ts|tsx|mts|mjs)$/.test(p) &&
       !p.startsWith("scripts/db/") &&
-      !p.startsWith("src/db/"),
+      !p.startsWith("src/db/") &&
+      p !== "src/server/postgres.ts",
   );
 const RAW =
   /from\s+["'](postgres|@\/server\/postgres|(?:\.{1,2}\/)+(?:[\w-]+\/)*db)["']/;

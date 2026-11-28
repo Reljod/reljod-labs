@@ -1,15 +1,15 @@
 import "server-only";
 import {
   type Insertable,
-  Kysely,
+  type Kysely,
   type RawBuilder,
   type Selectable,
   sql,
   type Transaction,
   type Updateable,
 } from "kysely";
-import { PostgresJSDialect } from "kysely-postgres-js";
 import { db as sharedPool } from "@/server/postgres";
+import { kysely } from "./connect";
 import type { DB } from "./types.generated";
 
 /**
@@ -25,9 +25,7 @@ import type { DB } from "./types.generated";
  * Rules and reasons: docs/engineering/database.md.
  */
 export function database(): Kysely<DB> {
-  instance ??= new Kysely<DB>({
-    dialect: new PostgresJSDialect({ postgres: sharedPool() }),
-  });
+  instance ??= kysely(sharedPool());
   return instance;
 }
 
