@@ -10,10 +10,6 @@ e2e/global-teardown.ts
 e2e/name-extraction.spec.ts
 e2e/process-transfer.spec.ts
 scripts/seed-casework.mts
-src/features/access/server/db.ts
-src/features/access/server/mcp-tokens.ts
-src/features/access/server/repository.ts
-src/features/access/server/storage-purge.ts
 src/features/bank/core/audit.ts
 src/features/bank/core/bank.db.test.ts
 src/features/bank/core/bank.smoke.test.ts

@@ -28,14 +28,14 @@ describe.skipIf(!url)("Access on Postgres", () => {
   let repo: typeof import("./repository");
   let tokens: typeof import("./mcp-tokens");
   let purge: typeof import("./storage-purge");
-  let sql: typeof import("./db").sql;
+  let sql: typeof import("@/server/postgres").db;
 
   beforeAll(async () => {
     process.env.DATABASE_URL = url;
     repo = await import("./repository");
     tokens = await import("./mcp-tokens");
     purge = await import("./storage-purge");
-    ({ sql } = await import("./db"));
+    ({ db: sql } = await import("@/server/postgres"));
     for (const id of USERS)
       await sql()`insert into auth.users (id, is_anonymous) values (${id}, ${id !== HOST})`;
   });

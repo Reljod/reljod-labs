@@ -1,12 +1,8 @@
-import "server-only";
-import { db } from "@/server/postgres";
-
-/**
- * The `access` schema is reached directly on the shared pool of this
- * function instance (`db()`), not through the Data API. The proxy runs on
+/*
+ * The `access` schema is reached directly through the typed client
+ * (`database()` from `@/db`), not through the Data API. The proxy runs on
  * the Node.js runtime, so it uses the same pool.
  */
-export const sql = db;
 
 /** Postgres's codes for a table or a function that is not there yet. */
 export const UNDEFINED_TABLE = "42P01";

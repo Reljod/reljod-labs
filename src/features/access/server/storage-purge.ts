@@ -1,5 +1,5 @@
 import "server-only";
-import { sql } from "./db";
+import { database, sql } from "@/db";
 import { supabase } from "./supabase";
 
 /** One Storage object a purge left behind. */
@@ -54,10 +54,12 @@ export async function drainStoragePurge(
 export const storagePurgeDeps: DrainDeps = {
   async next() {
     try {
-      return await sql()<QueuedObject[]>`
+      // `access.storage_purge_batch` returns table(bucket text, name text).
+      const { rows } = await sql<QueuedObject>`
         select bucket, name from access.storage_purge_batch(
           p_rows => 20, p_objects => 500
-        )`;
+        )`.execute(database());
+      return rows;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`Could not read the purge queue: ${message}`, {
