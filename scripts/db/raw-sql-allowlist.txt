@@ -42,7 +42,6 @@ src/features/canvas/server/sandbox/session.ts
 src/features/canvas/server/trail.ts
 src/features/canvas/server/views.ts
 src/features/canvas/server/workspace.ts
-src/features/casework/server/repository.ts
 src/features/client-manager/server/caps.ts
 src/features/client-manager/server/db.ts
 src/features/client-manager/server/repository.ts

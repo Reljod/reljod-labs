@@ -23,6 +23,7 @@ const desk: SessionRow = {
   title: null,
   created_at: "",
   last_active_at: "",
+  expires_at: "",
 };
 const otherDesk: SessionRow = {
   ...desk,
@@ -44,6 +45,7 @@ const run = (patch: Partial<RunRow> = {}): RunRow => ({
   error: null,
   created_at: new Date().toISOString(),
   completed_at: null,
+  visitor_hash: "v",
   ...patch,
 });
 
