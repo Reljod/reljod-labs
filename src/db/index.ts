@@ -2,7 +2,6 @@ import "server-only";
 import {
   type Insertable,
   type Kysely,
-  type RawBuilder,
   type Selectable,
   sql,
   type Transaction,
@@ -43,20 +42,6 @@ export type NewRow<T extends Table> = Insertable<DB[T]>;
 /** What an update takes: every column optional. */
 export type RowUpdate<T extends Table> = Updateable<DB[T]>;
 
-/**
- * A value for a `jsonb` column or argument.
- * Typed by what it carries, so a column overridden with its own JSON type
- * (scripts/db/types.mjs, JSON_COLUMNS) only takes that shape.
- */
-export function jsonb<T>(value: T): RawBuilder<T> {
-  // JSON text cast through `text`, so the parameter's type is fixed whatever
-  // the value: postgres.js serializes by the type Postgres reports, sends a
-  // string to a `text` parameter as it is, and never encodes it a second
-  // time. (`${value}::jsonb` encodes objects once but sends a boolean, a Date
-  // or an array of either as its own type, which then fails or stores the
-  // wrong value.)
-  return sql<T>`${JSON.stringify(value) ?? null}::text::jsonb`;
-}
-
+export { jsonb } from "./connect";
 export { sql };
 export type { DB };

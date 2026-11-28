@@ -1,7 +1,9 @@
-import { Kysely } from "kysely";
+import { Kysely, type RawBuilder, sql } from "kysely";
 import { PostgresJSDialect } from "kysely-postgres-js";
 import postgres from "postgres";
 import type { DB } from "./types.generated";
+
+export type { Json } from "./types.generated";
 
 /*
  * The pool settings and the typed client, without `server-only`, so code that
@@ -79,6 +81,21 @@ export function isoTimestamp(value: string): string {
     .replace(" ", "T")
     .replace(/([+-]\d\d)$/, "$1:00")
     .replace(/([+-]\d\d)(\d\d)$/, "$1:$2");
+}
+
+/**
+ * A value for a `jsonb` column or argument.
+ * Typed by what it carries, so a column overridden with its own JSON type
+ * (scripts/db/types.mjs, JSON_COLUMNS) only takes that shape.
+ */
+export function jsonb<T>(value: T): RawBuilder<T> {
+  // JSON text cast through `text`, so the parameter's type is fixed whatever
+  // the value: postgres.js serializes by the type Postgres reports, sends a
+  // string to a `text` parameter as it is, and never encodes it a second
+  // time. (`${value}::jsonb` encodes objects once but sends a boolean, a Date
+  // or an array of either as its own type, which then fails or stores the
+  // wrong value.)
+  return sql<T>`${JSON.stringify(value) ?? null}::text::jsonb`;
 }
 
 /** The typed client over a pool someone else owns (and ends). */

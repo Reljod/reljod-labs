@@ -107,6 +107,10 @@ await database().transaction().execute(async (trx) => {
 - `sql` fragments are for what the builder cannot say (advisory locks, `interval`, a call to a SQL function). Whatever a fragment contains is not checked, so keep it small, reference columns with `eb.ref("column")`, and type its result with what the column is (`sql<string>`), not a guess.
 - `jsonb` columns are `Json` unless a column has its own type. Give one a type in `JSON_COLUMNS` (`scripts/db/types.mjs`), pointing at a zod schema's inferred type, and parse the value with that schema where it is read, because old rows and rows other code wrote may not match. Write with `jsonb(value)`.
 - A SQL function (`bank.post_entry`, `access.purge_owner`) is called with `sql`, its result typed from the function's `returns`.
+- `jsonb(value)` sends the value itself and casts it: postgres.js asks Postgres for the parameter's type and stringifies it once. Never pass `JSON.stringify(value)`, which stores a jsonb string holding the JSON.
+- A column a check constraint limits to a few words (`status`, `kind`) is `string` in the generated types. A feature that hands rows out with those words narrows the row type from `Row<…>` (`Omit<Row<"loupe.uploads">, "kind"> & { kind: DocumentKind }`), never by writing the row again.
+- Code outside Next (the e2e suite, `scripts/*.mts` under plain Node) cannot import `@/db` (`server-only`). It uses `connect(url)` from `src/db/connect.ts`: the same pool settings on a pool of its own, ended with `destroy()`. A script run by Node names the file with its `.ts` extension (`../src/db/connect.ts`, with the `@ts-expect-error TS5097` comment other scripts carry).
+- Unit tests mock `@/db` with `recordingDatabase()` from `src/db/testing.ts`: a client that compiles each statement as Postgres would get it, records it and answers from the test, so a test can assert the SQL and its parameters.
 
 ### Moving a file off raw postgres.js
 
