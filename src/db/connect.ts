@@ -25,10 +25,18 @@ export type { Json } from "./types.generated";
  * offset, and `date` as `YYYY-MM-DD`. `undefined` is sent as null.
  *
  * `debug` is called once per statement (the benchmark's counter).
+ *
+ * `timestamptz: "utc"` reads `timestamptz` as `Date#toISOString()` instead
+ * (`2026-11-27T10:00:00.123Z`): the form the bank's API has always answered
+ * with (`src/features/bank/core/client.ts`).
  */
 export function postgresPool(
   url: string,
-  { max = 4, debug }: { max?: number; debug?: () => void } = {},
+  {
+    max = 4,
+    debug,
+    timestamptz = "offset",
+  }: { max?: number; debug?: () => void; timestamptz?: "offset" | "utc" } = {},
 ) {
   return postgres(url, {
     prepare: false,
@@ -50,7 +58,10 @@ export function postgresPool(
         from: [1184],
         serialize: (value: string | Date) =>
           value instanceof Date ? value.toISOString() : value,
-        parse: isoTimestamp,
+        parse:
+          timestamptz === "utc"
+            ? (value: string) => new Date(value).toISOString()
+            : isoTimestamp,
       },
       timestamp: {
         to: 1114,
