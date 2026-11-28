@@ -68,7 +68,6 @@ src/features/harness/server/sessions.ts
 src/features/harness/server/skills.ts
 src/features/harness/server/staff.ts
 src/features/harness/server/workspace.ts
-src/features/loupe/server/repository.ts
 src/features/operator/server/db.ts
 src/features/operator/server/repository.ts
 src/features/process-transfer/server/db.ts

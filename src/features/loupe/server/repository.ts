@@ -1,8 +1,10 @@
 import "server-only";
+import type { UpdateObject } from "kysely";
+import { type Database, type DB, database, jsonb, type Row, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import type { Owner } from "@/features/access/domain/owner";
 import { LimitError } from "@/platform/errors";
 import type { RateLimiter } from "@/platform/rate/limiter";
-import { type Db, jsonb, db as pool } from "@/server/postgres";
 import type { AuditAction, AuditEvent } from "../domain/api";
 import type {
   ExaminationStatus,
@@ -40,17 +42,28 @@ import type {
 } from "./ports";
 
 /*
- * Every read and write of Loupe's saved data, on the shared pool. Each
+ * Every read and write of Loupe's saved data, through the typed client. Each
  * function takes the Owner and scopes to it (ADR 0011); none calls the gate,
  * which the entry point (route, page, MCP token) has already passed. The
  * services reach them through the repositories at the bottom of this file.
  */
 
+/** App data as a `jsonb` value: JSON-serialisable by construction. */
+const json = (value: unknown) => jsonb(value as Json);
+
+/** An advisory lock held until the transaction ends. */
+const lock = (db: Database, key: string) =>
+  sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(db);
+
 // Owners ---------------------------------------------------------------------------
 
 /** The Owner's one top-level row; every other row cascades from it. */
-async function ensureOwner(owner: Owner, db: Db = pool()) {
-  await db`insert into loupe.owners (owner) values (${owner}) on conflict do nothing`;
+async function ensureOwner(owner: Owner, db: Database = database()) {
+  await db
+    .insertInto("loupe.owners")
+    .values({ owner })
+    .onConflict((conflict) => conflict.doNothing())
+    .execute();
 }
 
 // Rows -------------------------------------------------------------------------------
@@ -66,17 +79,6 @@ function stateOf(value: unknown): ExaminationState {
   };
 }
 
-type RawExamination = Omit<
-  ExaminationRow,
-  "cost_usd" | "state" | "started_at" | "ended_at" | "rulebook"
-> & {
-  cost_usd: string | number;
-  state: unknown;
-  rulebook: unknown;
-  started_at: Date | string;
-  ended_at: Date | string | null;
-};
-
 const iso = (value: Date | string) =>
   value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 
@@ -86,14 +88,26 @@ function rulebookOf(value: unknown): Rulebook {
   return parsed.success ? parsed.data : DEFAULT_RULEBOOK;
 }
 
-function toRow(raw: RawExamination): ExaminationRow {
+/**
+ * An Examination as the services see it. Its text and jsonb columns hold
+ * what this file wrote; the state and the Rulebook are re-read leniently.
+ */
+function toRow(raw: Row<"loupe.examinations">): ExaminationRow {
   return {
-    ...raw,
+    // The other jsonb and text columns hold what `create` and `update` wrote.
+    ...(raw as unknown as Omit<
+      ExaminationRow,
+      "cost_usd" | "state" | "rulebook" | "pages" | "findings"
+    >),
     cost_usd: Number(raw.cost_usd),
     state: stateOf(raw.state),
     rulebook: rulebookOf(raw.rulebook),
-    pages: Array.isArray(raw.pages) ? raw.pages : [],
-    findings: Array.isArray(raw.findings) ? raw.findings : [],
+    pages: Array.isArray(raw.pages)
+      ? (raw.pages as ExaminationRow["pages"])
+      : [],
+    findings: Array.isArray(raw.findings)
+      ? (raw.findings as ExaminationRow["findings"])
+      : [],
     started_at: iso(raw.started_at),
     ended_at: raw.ended_at ? iso(raw.ended_at) : null,
   };
@@ -109,13 +123,18 @@ const DEFAULT_VERSION: RulebookVersion = {
   changes: [],
 };
 
-type RulebookRow = {
-  version: number;
-  rulebook: unknown;
-  note: string | null;
-  changes: unknown;
-  created_at: Date | string;
-};
+type RulebookRow = Pick<
+  Row<"loupe.rulebooks">,
+  "version" | "rulebook" | "note" | "changes" | "created_at"
+>;
+
+const RULEBOOK_COLUMNS = [
+  "version",
+  "rulebook",
+  "note",
+  "changes",
+  "created_at",
+] as const;
 
 function toVersion(row: RulebookRow): RulebookVersion {
   return {
@@ -129,56 +148,80 @@ function toVersion(row: RulebookRow): RulebookVersion {
 
 async function currentRulebook(
   owner: Owner,
-  db: Db = pool(),
+  db: Database = database(),
 ): Promise<RulebookVersion> {
-  const rows = await db<RulebookRow[]>`
-    select version, rulebook, note, changes, created_at
-    from loupe.rulebooks
-    where owner = ${owner}
-    order by version desc
-    limit 1`;
-  return rows[0] ? toVersion(rows[0]) : DEFAULT_VERSION;
+  const row = await db
+    .selectFrom("loupe.rulebooks")
+    .select(RULEBOOK_COLUMNS)
+    .where("owner", "=", owner)
+    .orderBy("version", "desc")
+    .limit(1)
+    .executeTakeFirst();
+  return row ? toVersion(row) : DEFAULT_VERSION;
+}
+
+/** How many rows of the Owner's a table got in the last day. */
+async function usedToday(
+  db: Database,
+  table: "loupe.rulebooks" | "loupe.uploads",
+  owner: Owner,
+) {
+  const row = await db
+    .selectFrom(table)
+    .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("used"))
+    .where("owner", "=", owner)
+    .where("created_at", ">", sql<string>`now() - interval '1 day'`)
+    .executeTakeFirstOrThrow();
+  return row.used;
 }
 
 export const rulebookRepository: RulebookRepository = {
   async list(owner) {
-    const rows = await pool()<RulebookRow[]>`
-      select version, rulebook, note, changes, created_at
-      from loupe.rulebooks
-      where owner = ${owner}
-      order by version desc
-      limit 100`;
+    const rows = await database()
+      .selectFrom("loupe.rulebooks")
+      .select(RULEBOOK_COLUMNS)
+      .where("owner", "=", owner)
+      .orderBy("version", "desc")
+      .limit(100)
+      .execute();
     return [...rows.map(toVersion), DEFAULT_VERSION];
   },
 
   current: (owner) => currentRulebook(owner),
 
   insert(input) {
-    return pool().begin(async (tx) => {
-      await ensureOwner(input.owner, tx);
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`loupe:rulebook:${input.owner}`}, 0))`;
-      if (input.perDay !== null) {
-        const [{ used }] = await tx<{ used: number }[]>`
-          select count(*)::int as used from loupe.rulebooks
-          where owner = ${input.owner} and created_at > now() - interval '1 day'`;
-        if (used >= input.perDay) return { over: used };
-      }
-      const before = await currentRulebook(input.owner, tx);
-      const changes = diffRulebooks(before.rulebook, input.rulebook);
-      if (changes.length === 0) return { unchanged: true as const };
-      const version = before.version + 1;
-      await tx`
-        insert into loupe.rulebooks (owner, version, rulebook, note, changes)
-        values (${input.owner}, ${version}, ${jsonb(tx, input.rulebook)}, ${input.note}, ${jsonb(tx, changes)})`;
-      await appendAudit(
-        input.owner,
-        "rulebook.saved",
-        input.via,
-        { version, changes: changes.length, note: input.note },
-        tx,
-      );
-      return { version, changes };
-    });
+    return database()
+      .transaction()
+      .execute(async (trx) => {
+        await ensureOwner(input.owner, trx);
+        await lock(trx, `loupe:rulebook:${input.owner}`);
+        if (input.perDay !== null) {
+          const used = await usedToday(trx, "loupe.rulebooks", input.owner);
+          if (used >= input.perDay) return { over: used };
+        }
+        const before = await currentRulebook(input.owner, trx);
+        const changes = diffRulebooks(before.rulebook, input.rulebook);
+        if (changes.length === 0) return { unchanged: true as const };
+        const version = before.version + 1;
+        await trx
+          .insertInto("loupe.rulebooks")
+          .values({
+            owner: input.owner,
+            version,
+            rulebook: json(input.rulebook),
+            note: input.note,
+            changes: json(changes),
+          })
+          .execute();
+        await appendAudit(
+          input.owner,
+          "rulebook.saved",
+          input.via,
+          { version, changes: changes.length, note: input.note },
+          trx,
+        );
+        return { version, changes };
+      });
   },
 };
 
@@ -196,100 +239,123 @@ function toUpload(row: UploadRow): UploadSummary {
   };
 }
 
+const asUpload = (row: Row<"loupe.uploads">) => row as UploadRow;
+
 export const uploadRepository: UploadRepository = {
   insert(input) {
-    return pool().begin(async (tx) => {
-      await ensureOwner(input.owner, tx);
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`loupe:upload:${input.owner}`}, 0))`;
-      if (input.perDay !== null) {
-        const [{ used }] = await tx<{ used: number }[]>`
-          select count(*)::int as used from loupe.uploads
-          where owner = ${input.owner} and created_at > now() - interval '1 day'`;
-        if (used >= input.perDay) return { over: used };
-      }
-      await tx`
-        insert into loupe.uploads
-          (id, owner, title, kind, format, content_type, bytes, storage_path, forgery, visitor_hash)
-        values
-          (${input.id}, ${input.owner}, ${input.title}, ${input.kind}, ${input.format},
-           ${input.contentType}, ${input.bytes}, ${input.storagePath},
-           ${input.forgery ? jsonb(tx, input.forgery) : null}, ${input.visitorHash})`;
-      await appendAudit(
-        input.owner,
-        input.forgery ? "forgery.created" : "upload.created",
-        input.via,
-        {
-          uploadId: input.id,
-          title: input.title,
-          bytes: input.bytes,
-          ...(input.forgery
-            ? {
-                sampleId: input.forgery.sampleId,
-                edits: input.forgery.edits.length,
-              }
-            : {}),
-        },
-        tx,
-      );
-      return { ok: true as const };
-    });
+    return database()
+      .transaction()
+      .execute(async (trx) => {
+        await ensureOwner(input.owner, trx);
+        await lock(trx, `loupe:upload:${input.owner}`);
+        if (input.perDay !== null) {
+          const used = await usedToday(trx, "loupe.uploads", input.owner);
+          if (used >= input.perDay) return { over: used };
+        }
+        await trx
+          .insertInto("loupe.uploads")
+          .values({
+            id: input.id,
+            owner: input.owner,
+            title: input.title,
+            kind: input.kind,
+            format: input.format,
+            content_type: input.contentType,
+            bytes: input.bytes,
+            storage_path: input.storagePath,
+            forgery: input.forgery ? json(input.forgery) : null,
+            visitor_hash: input.visitorHash,
+          })
+          .execute();
+        await appendAudit(
+          input.owner,
+          input.forgery ? "forgery.created" : "upload.created",
+          input.via,
+          {
+            uploadId: input.id,
+            title: input.title,
+            bytes: input.bytes,
+            ...(input.forgery
+              ? {
+                  sampleId: input.forgery.sampleId,
+                  edits: input.forgery.edits.length,
+                }
+              : {}),
+          },
+          trx,
+        );
+        return { ok: true as const };
+      });
   },
 
   async owned(owner, uploadId) {
     if (!isUuid(uploadId)) return null;
-    const rows = await pool()<UploadRow[]>`
-      select * from loupe.uploads where id = ${uploadId} and owner = ${owner}`;
-    return rows[0] ?? null;
+    const row = await database()
+      .selectFrom("loupe.uploads")
+      .selectAll()
+      .where("id", "=", uploadId)
+      .where("owner", "=", owner)
+      .executeTakeFirst();
+    return row ? asUpload(row) : null;
   },
 
   async list(owner) {
-    const rows = await pool()<UploadRow[]>`
-      select * from loupe.uploads where owner = ${owner}
-      order by created_at desc limit 50`;
-    return rows.map(toUpload);
+    const rows = await database()
+      .selectFrom("loupe.uploads")
+      .selectAll()
+      .where("owner", "=", owner)
+      .orderBy("created_at", "desc")
+      .limit(50)
+      .execute();
+    return rows.map((row) => toUpload(asUpload(row)));
   },
 };
 
 // Examinations ---------------------------------------------------------------------
 
-const JSON_COLUMNS = new Set([
-  "pages",
-  "findings",
-  "verdict",
-  "score",
-  "gate",
-  "rulebook",
-]);
+type ExaminationUpdate = UpdateObject<DB, "loupe.examinations">;
 
-function assignments(db: Db, patch: ExaminationPatch) {
-  const values: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) continue;
-    values[key] =
-      JSON_COLUMNS.has(key) && value !== null ? jsonb(db, value) : value;
-  }
-  return values;
+/**
+ * A patch as the values an update sets: undefined keys dropped, the jsonb
+ * columns sent as JSON. A null stays SQL null, not JSON `null`.
+ */
+function assignments(patch: ExaminationPatch): ExaminationUpdate {
+  const asJson = (value: unknown) =>
+    value === undefined ? undefined : value === null ? null : json(value);
+  // Every column a patch may carry, so a new one cannot be left out here.
+  const all: {
+    [column in keyof Required<ExaminationPatch>]: ExaminationUpdate[column];
+  } = {
+    status: patch.status,
+    workflow_run_id: patch.workflow_run_id,
+    cost_usd: patch.cost_usd,
+    kind: patch.kind,
+    pages: asJson(patch.pages),
+    findings: asJson(patch.findings),
+    verdict: asJson(patch.verdict),
+    score: asJson(patch.score),
+    gate: asJson(patch.gate),
+    stopped_by: patch.stopped_by,
+    error: patch.error,
+    rulebook_version: patch.rulebook_version,
+    rulebook: asJson(patch.rulebook),
+  };
+  return Object.fromEntries(
+    Object.entries(all).filter(([, value]) => value !== undefined),
+  );
 }
 
 async function getExamination(
   examinationId: string,
 ): Promise<ExaminationRow | null> {
   if (!isUuid(examinationId)) return null;
-  const rows = await pool()<RawExamination[]>`
-    select * from loupe.examinations where id = ${examinationId}`;
-  return rows[0] ? toRow(rows[0]) : null;
+  const row = await database()
+    .selectFrom("loupe.examinations")
+    .selectAll()
+    .where("id", "=", examinationId)
+    .executeTakeFirst();
+  return row ? toRow(row) : null;
 }
-
-type RawPulse = Omit<
-  ExaminationPulse,
-  "started_at" | "pageCount" | "stub" | "origin" | "driver"
-> & {
-  started_at: Date | string;
-  page_count: number;
-  stub: boolean | null;
-  origin: string | null;
-  driver: ExaminationPulse["driver"] | null;
-};
 
 export const examinationRepository: ExaminationRepository = {
   /**
@@ -297,95 +363,165 @@ export const examinationRepository: ExaminationRepository = {
    * visitor, so two requests at once cannot both take the last place.
    */
   create(input) {
-    return pool().begin(async (tx) => {
-      await ensureOwner(input.owner, tx);
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`loupe:owner:${input.owner}`}, 0))`;
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`loupe:visitor:${input.visitorHash}`}, 0))`;
-      if (input.limits) {
-        const stale = `${Math.round(input.limits.staleMs / 1000)} seconds`;
-        // The Owner's and the visitor's counts in one round trip.
-        const [{ active, today, hour }] = await tx<
-          { active: number; today: number; hour: number }[]
-        >`
-          select
-            (select count(*) from loupe.examinations
-              where owner = ${input.owner} and status in ('queued', 'running')
-                and started_at > now() - ${stale}::interval)::int as active,
-            (select count(*) from loupe.examinations
-              where owner = ${input.owner}
-                and started_at > now() - interval '1 day')::int as today,
-            (select count(*) from loupe.examinations
-              where visitor_hash = ${input.visitorHash}
-                and started_at > now() - interval '1 hour')::int as hour`;
-        if (active >= input.limits.activePerOwner)
-          return { over: "active" as const, count: active };
-        if (today >= input.limits.perOwnerPerDay)
-          return { over: "day" as const, count: today };
-        if (hour >= input.limits.perVisitorPerHour)
-          return { over: "hour" as const, count: hour };
-      }
-      const [{ id }] = await tx<{ id: string }[]>`
-        insert into loupe.examinations
-          (owner, visitor_hash, title, kind, format, source, is_forgery, model,
-           examiner, rulebook_version, rulebook, state, via)
-        values
-          (${input.owner}, ${input.visitorHash}, ${input.title}, ${input.kind},
-           ${input.format}, ${jsonb(tx, input.source)}, ${input.isForgery},
-           ${input.model}, ${input.driver === "examiner"}, ${input.rulebookVersion},
-           ${jsonb(tx, input.rulebook)},
-           ${jsonb(tx, emptyState({ driver: input.driver, origin: input.origin, stub: input.stub }))},
-           ${input.via})
-        returning id`;
-      await appendAudit(
-        input.owner,
-        "examination.started",
-        input.via,
-        {
-          examinationId: id,
-          title: input.title,
-          source: input.source.kind,
-          driver: input.driver,
-          model: input.driver === "examiner" ? input.model : null,
-          rulebookVersion: input.rulebookVersion,
-        },
-        tx,
-      );
-      return { examinationId: id };
-    });
+    return database()
+      .transaction()
+      .execute(async (trx) => {
+        await ensureOwner(input.owner, trx);
+        await lock(trx, `loupe:owner:${input.owner}`);
+        await lock(trx, `loupe:visitor:${input.visitorHash}`);
+        if (input.limits) {
+          const stale = `${Math.round(input.limits.staleMs / 1000)} seconds`;
+          // The Owner's and the visitor's counts in one round trip.
+          const { active, today, hour } = await trx
+            .selectNoFrom((eb) => [
+              eb
+                .selectFrom("loupe.examinations")
+                .select((inner) =>
+                  inner.cast<number>(inner.fn.countAll(), "integer").as("n"),
+                )
+                .where("owner", "=", input.owner)
+                .where("status", "in", ["queued", "running"])
+                .where(
+                  "started_at",
+                  ">",
+                  sql<string>`now() - ${stale}::interval`,
+                )
+                .$asScalar()
+                .$notNull()
+                .as("active"),
+              eb
+                .selectFrom("loupe.examinations")
+                .select((inner) =>
+                  inner.cast<number>(inner.fn.countAll(), "integer").as("n"),
+                )
+                .where("owner", "=", input.owner)
+                .where("started_at", ">", sql<string>`now() - interval '1 day'`)
+                .$asScalar()
+                .$notNull()
+                .as("today"),
+              eb
+                .selectFrom("loupe.examinations")
+                .select((inner) =>
+                  inner.cast<number>(inner.fn.countAll(), "integer").as("n"),
+                )
+                .where("visitor_hash", "=", input.visitorHash)
+                .where(
+                  "started_at",
+                  ">",
+                  sql<string>`now() - interval '1 hour'`,
+                )
+                .$asScalar()
+                .$notNull()
+                .as("hour"),
+            ])
+            .executeTakeFirstOrThrow();
+          if (active >= input.limits.activePerOwner)
+            return { over: "active" as const, count: active };
+          if (today >= input.limits.perOwnerPerDay)
+            return { over: "day" as const, count: today };
+          if (hour >= input.limits.perVisitorPerHour)
+            return { over: "hour" as const, count: hour };
+        }
+        const { id } = await trx
+          .insertInto("loupe.examinations")
+          .values({
+            owner: input.owner,
+            visitor_hash: input.visitorHash,
+            title: input.title,
+            kind: input.kind,
+            format: input.format,
+            source: json(input.source),
+            is_forgery: input.isForgery,
+            model: input.model,
+            examiner: input.driver === "examiner",
+            rulebook_version: input.rulebookVersion,
+            rulebook: json(input.rulebook),
+            state: json(
+              emptyState({
+                driver: input.driver,
+                origin: input.origin,
+                stub: input.stub,
+              }),
+            ),
+            via: input.via,
+          })
+          .returning("id")
+          .executeTakeFirstOrThrow();
+        await appendAudit(
+          input.owner,
+          "examination.started",
+          input.via,
+          {
+            examinationId: id,
+            title: input.title,
+            source: input.source.kind,
+            driver: input.driver,
+            model: input.driver === "examiner" ? input.model : null,
+            rulebookVersion: input.rulebookVersion,
+          },
+          trx,
+        );
+        return { examinationId: id };
+      });
   },
 
   get: getExamination,
 
   async owned(owner, examinationId) {
     if (!isUuid(examinationId)) return null;
-    const rows = await pool()<RawExamination[]>`
-      select * from loupe.examinations
-      where id = ${examinationId} and owner = ${owner}`;
-    return rows[0] ? toRow(rows[0]) : null;
+    const row = await database()
+      .selectFrom("loupe.examinations")
+      .selectAll()
+      .where("id", "=", examinationId)
+      .where("owner", "=", owner)
+      .executeTakeFirst();
+    return row ? toRow(row) : null;
   },
 
   async owns(owner, examinationId) {
     if (!isUuid(examinationId)) return false;
-    const rows = await pool()`
-      select 1 from loupe.examinations
-      where id = ${examinationId} and owner = ${owner}`;
+    const rows = await database()
+      .selectFrom("loupe.examinations")
+      .select(sql.lit(1).as("one"))
+      .where("id", "=", examinationId)
+      .where("owner", "=", owner)
+      .execute();
     return rows.length > 0;
   },
 
   async pulse(examinationId) {
     if (!isUuid(examinationId)) return null;
-    const rows = await pool()<RawPulse[]>`
-      select id, owner, status, started_at, visitor_hash, verdict, error,
-        state->>'driver' as driver,
-        jsonb_array_length(pages)::int as page_count,
-        (state->>'stub')::boolean as stub,
-        state->>'origin' as origin
-      from loupe.examinations where id = ${examinationId}`;
-    const raw = rows[0];
+    const raw = await database()
+      .selectFrom("loupe.examinations")
+      .select((eb) => [
+        "id",
+        "owner",
+        "status",
+        "started_at",
+        "visitor_hash",
+        "verdict",
+        "error",
+        sql<
+          ExaminationPulse["driver"] | null
+        >`${eb.ref("state")}->>'driver'`.as("driver"),
+        eb
+          .cast<number>(
+            eb.fn<number>("jsonb_array_length", ["pages"]),
+            "integer",
+          )
+          .as("page_count"),
+        sql<boolean | null>`(${eb.ref("state")}->>'stub')::boolean`.as("stub"),
+        sql<string | null>`${eb.ref("state")}->>'origin'`.as("origin"),
+      ])
+      .where("id", "=", examinationId)
+      .executeTakeFirst();
     if (!raw) return null;
     const { page_count, stub, origin, driver, started_at, ...rest } = raw;
     return {
-      ...rest,
+      ...(rest as Omit<
+        ExaminationPulse,
+        "started_at" | "pageCount" | "stub" | "origin" | "driver"
+      >),
       started_at: iso(started_at),
       pageCount: page_count,
       stub: stub === true,
@@ -395,34 +531,68 @@ export const examinationRepository: ExaminationRepository = {
   },
 
   async list(owner): Promise<ExaminationSummary[]> {
-    const rows = await pool()<RawExamination[]>`
-      select id, owner, title, kind, format, source, is_forgery, status, model,
-        examiner, rulebook_version, workflow_run_id, cost_usd, findings, verdict,
-        score, gate, stopped_by, error, visitor_hash, via, started_at, ended_at,
-        '[]'::jsonb as pages,
-        jsonb_build_object('driver', coalesce(state->>'driver', 'examiner')) as state,
-        'null'::jsonb as rulebook
-      from loupe.examinations
-      where owner = ${owner}
-      order by started_at desc
-      limit 40`;
+    const rows = await database()
+      .selectFrom("loupe.examinations")
+      .select((eb) => [
+        "id",
+        "owner",
+        "title",
+        "kind",
+        "format",
+        "source",
+        "is_forgery",
+        "status",
+        "model",
+        "examiner",
+        "rulebook_version",
+        "workflow_run_id",
+        "cost_usd",
+        "findings",
+        "verdict",
+        "score",
+        "gate",
+        "stopped_by",
+        "error",
+        "visitor_hash",
+        "via",
+        "started_at",
+        "ended_at",
+        // A summary needs neither the pages, the state nor the Rulebook.
+        sql<Json>`'[]'::jsonb`.as("pages"),
+        sql<Json>`jsonb_build_object('driver', coalesce(${eb.ref("state")}->>'driver', 'examiner'))`.as(
+          "state",
+        ),
+        sql<Json>`'null'::jsonb`.as("rulebook"),
+      ])
+      .where("owner", "=", owner)
+      .orderBy("started_at", "desc")
+      .limit(40)
+      .execute();
     return rows.map((row) => toSummary(toRow(row)));
   },
 
   async update(examinationId, patch) {
-    const db = pool();
-    const values = assignments(db, patch);
+    const values = assignments(patch);
     if (Object.keys(values).length === 0) return;
-    await db`update loupe.examinations set ${db(values)} where id = ${examinationId}`;
+    await database()
+      .updateTable("loupe.examinations")
+      .set(values)
+      .where("id", "=", examinationId)
+      .execute();
   },
 
   async endIfGoing(examinationId, patch) {
-    const db = pool();
-    const values = { ...assignments(db, patch), ended_at: new Date() };
-    const rows = await db`
-      update loupe.examinations set ${db(values)}
-      where id = ${examinationId} and status in ('queued', 'running')
-      returning id`;
+    const values = {
+      ...assignments(patch),
+      ended_at: new Date().toISOString(),
+    };
+    const rows = await database()
+      .updateTable("loupe.examinations")
+      .set(values)
+      .where("id", "=", examinationId)
+      .where("status", "in", ["queued", "running"])
+      .returning("id")
+      .execute();
     return rows.length > 0;
   },
 
@@ -431,27 +601,33 @@ export const examinationRepository: ExaminationRepository = {
    * refusal, which leaves the state as it was.
    */
   mutate(examinationId, change) {
-    return pool().begin(async (tx) => {
-      const rows = await tx<RawExamination[]>`
-        select * from loupe.examinations where id = ${examinationId} for update`;
-      if (!rows[0]) return { refusal: "No such Examination." };
-      const row = toRow(rows[0]);
-      const next = change(row);
-      if ("refusal" in next) return next;
-      const values = {
-        ...assignments(tx, next.patch ?? {}),
-        state: jsonb(tx, next.state),
-      };
-      await tx`update loupe.examinations set ${tx(values)} where id = ${examinationId}`;
-      return {
-        result: next.result,
-        row: {
-          ...row,
-          ...(next.patch ?? {}),
-          state: next.state,
-        } as ExaminationRow,
-      };
-    });
+    return database()
+      .transaction()
+      .execute(async (trx) => {
+        const found = await trx
+          .selectFrom("loupe.examinations")
+          .selectAll()
+          .where("id", "=", examinationId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!found) return { refusal: "No such Examination." };
+        const row = toRow(found);
+        const next = change(row);
+        if ("refusal" in next) return next;
+        await trx
+          .updateTable("loupe.examinations")
+          .set({ ...assignments(next.patch ?? {}), state: json(next.state) })
+          .where("id", "=", examinationId)
+          .execute();
+        return {
+          result: next.result,
+          row: {
+            ...row,
+            ...(next.patch ?? {}),
+            state: next.state,
+          } as ExaminationRow,
+        };
+      });
   },
 };
 
@@ -460,23 +636,24 @@ export async function examinationStatus(
   examinationId: string,
 ): Promise<ExaminationStatus | null> {
   if (!isUuid(examinationId)) return null;
-  const rows = await pool()<{ status: ExaminationStatus }[]>`
-    select status from loupe.examinations where id = ${examinationId}`;
-  return rows[0]?.status ?? null;
+  const row = await database()
+    .selectFrom("loupe.examinations")
+    .select("status")
+    .where("id", "=", examinationId)
+    .executeTakeFirst();
+  return (row?.status as ExaminationStatus | undefined) ?? null;
 }
 
 // The Trail --------------------------------------------------------------------------
 
-type EventRow = {
-  seq: number;
-  at: Date | string;
-  type: string;
-  payload: Record<string, unknown>;
-};
+type EventRow = Pick<
+  Row<"loupe.examination_events">,
+  "seq" | "at" | "type" | "payload"
+>;
 
 function toEvent(row: EventRow): StoredEvent {
   return {
-    ...row.payload,
+    ...(row.payload as Record<string, unknown>),
     type: row.type,
     seq: Number(row.seq),
     at: new Date(row.at).getTime(),
@@ -486,7 +663,6 @@ function toEvent(row: EventRow): StoredEvent {
 export const trailRepository: TrailRepository = {
   async append(examinationId, events) {
     if (events.length === 0) return;
-    const db = pool();
     const rows = events.map((event) => {
       const {
         type,
@@ -498,30 +674,38 @@ export const trailRepository: TrailRepository = {
       return {
         examination_id: examinationId,
         type,
-        payload: jsonb(db, payload),
+        payload: json(payload),
       };
     });
     // One statement, so the events of one call get consecutive seqs in order.
-    await db`insert into loupe.examination_events ${db(rows)}`;
+    await database()
+      .insertInto("loupe.examination_events")
+      .values(rows)
+      .execute();
   },
 
   async after(examinationId, after, limit = 500) {
     if (!isUuid(examinationId)) return [];
-    const rows = await pool()<EventRow[]>`
-      select seq, at, type, payload from loupe.examination_events
-      where examination_id = ${examinationId} and seq > ${after}
-      order by seq asc
-      limit ${limit}`;
+    const rows = await database()
+      .selectFrom("loupe.examination_events")
+      .select(["seq", "at", "type", "payload"])
+      .where("examination_id", "=", examinationId)
+      .where("seq", ">", after)
+      .orderBy("seq", "asc")
+      .limit(limit)
+      .execute();
     return rows.map(toEvent);
   },
 
   async all(examinationId) {
     if (!isUuid(examinationId)) return [];
-    const rows = await pool()<EventRow[]>`
-      select seq, at, type, payload from loupe.examination_events
-      where examination_id = ${examinationId}
-      order by seq asc
-      limit 5000`;
+    const rows = await database()
+      .selectFrom("loupe.examination_events")
+      .select(["seq", "at", "type", "payload"])
+      .where("examination_id", "=", examinationId)
+      .orderBy("seq", "asc")
+      .limit(5000)
+      .execute();
     return rows.map(toEvent);
   },
 };
@@ -535,13 +719,18 @@ export async function recordModelCall(record: {
   costUsd: number;
   latencyMs: number;
 }) {
-  await pool()`
-    insert into loupe.model_calls
-      (examination_id, model, input_tokens, output_tokens, cached_input_tokens, cost_usd, latency_ms)
-    values
-      (${record.examinationId}, ${record.model}, ${record.inputTokens},
-       ${record.outputTokens}, ${record.cachedInputTokens},
-       ${Number(record.costUsd.toFixed(6))}, ${Math.round(record.latencyMs)})`;
+  await database()
+    .insertInto("loupe.model_calls")
+    .values({
+      examination_id: record.examinationId,
+      model: record.model,
+      input_tokens: record.inputTokens,
+      output_tokens: record.outputTokens,
+      cached_input_tokens: record.cachedInputTokens,
+      cost_usd: Number(record.costUsd.toFixed(6)),
+      latency_ms: Math.round(record.latencyMs),
+    })
+    .execute();
 }
 
 // The Audit trail ------------------------------------------------------------------
@@ -555,11 +744,12 @@ async function appendAudit(
   action: AuditAction,
   via: "app" | "mcp",
   detail: AuditDetail,
-  db: Db = pool(),
+  db: Database = database(),
 ) {
-  await db`
-    insert into loupe.audit_events (owner, action, via, detail)
-    values (${owner}, ${action}, ${via}, ${jsonb(db, detail)})`;
+  await db
+    .insertInto("loupe.audit_events")
+    .values({ owner, action, via, detail: jsonb(detail) })
+    .execute();
 }
 
 export const auditRepository: AuditRepository = {
@@ -567,25 +757,20 @@ export const auditRepository: AuditRepository = {
   append: (owner, action, via, detail) =>
     appendAudit(owner, action, via, detail),
   async list(owner): Promise<AuditEvent[]> {
-    const rows = await pool()<
-      {
-        id: number;
-        at: Date | string;
-        action: AuditAction;
-        via: "app" | "mcp";
-        detail: AuditEvent["detail"];
-      }[]
-    >`
-      select id, at, action, via, detail from loupe.audit_events
-      where owner = ${owner}
-      order by id desc
-      limit 200`;
+    const rows = await database()
+      .selectFrom("loupe.audit_events")
+      .select(["id", "at", "action", "via", "detail"])
+      .where("owner", "=", owner)
+      .orderBy("id", "desc")
+      .limit(200)
+      .execute();
     return rows.map((row) => ({
       id: Number(row.id),
       at: iso(row.at),
-      action: row.action,
-      via: row.via,
-      detail: row.detail ?? {},
+      // Written only by `appendAudit`, from these types.
+      action: row.action as AuditAction,
+      via: row.via as "app" | "mcp",
+      detail: (row.detail as AuditEvent["detail"]) ?? {},
     }));
   },
 };
@@ -620,27 +805,33 @@ export function loupeRateLimiter(
       if (!owner) throw new Error("Loupe's caps are taken for an Owner.");
       const cap = caps[kind];
       const key = cap.by === "visitor" ? who.hash : owner;
-      const refusal = await pool().begin(async (tx) => {
-        await ensureOwner(owner, tx);
-        await tx`select pg_advisory_xact_lock(hashtextextended(${`loupe:rate:${kind}:${key}`}, 0))`;
-        const window = `${cap.windowHours} hours`;
-        const [{ used }] =
-          cap.by === "visitor"
-            ? await tx<{ used: number }[]>`
-                select count(*)::int as used from loupe.rate_events
-                where visitor_hash = ${who.hash} and kind = ${kind}
-                  and at > now() - ${window}::interval`
-            : await tx<{ used: number }[]>`
-                select count(*)::int as used from loupe.rate_events
-                where owner = ${owner} and kind = ${kind}
-                  and at > now() - ${window}::interval`;
-        if (used >= cap.limit)
-          return `That's ${used} ${cap.what} ${cap.windowHours === 1 ? "this hour" : "today"}. Try again later.`;
-        await tx`
-          insert into loupe.rate_events (owner, visitor_hash, kind)
-          values (${owner}, ${who.hash}, ${kind})`;
-        return null;
-      });
+      const refusal = await database()
+        .transaction()
+        .execute(async (trx) => {
+          await ensureOwner(owner, trx);
+          await lock(trx, `loupe:rate:${kind}:${key}`);
+          const window = `${cap.windowHours} hours`;
+          const { used } = await trx
+            .selectFrom("loupe.rate_events")
+            .select((eb) =>
+              eb.cast<number>(eb.fn.countAll(), "integer").as("used"),
+            )
+            .where((eb) =>
+              cap.by === "visitor"
+                ? eb("visitor_hash", "=", who.hash)
+                : eb("owner", "=", owner),
+            )
+            .where("kind", "=", kind)
+            .where("at", ">", sql<string>`now() - ${window}::interval`)
+            .executeTakeFirstOrThrow();
+          if (used >= cap.limit)
+            return `That's ${used} ${cap.what} ${cap.windowHours === 1 ? "this hour" : "today"}. Try again later.`;
+          await trx
+            .insertInto("loupe.rate_events")
+            .values({ owner, visitor_hash: who.hash, kind })
+            .execute();
+          return null;
+        });
       if (refusal) throw new LimitError(refusal);
     },
 
@@ -650,13 +841,18 @@ export function loupeRateLimiter(
         number
       >;
       if (who.trusted || kinds.length === 0) return zero;
-      const db = pool();
-      const rows = await db<{ kind: RateKind; used: number }[]>`
-        select kind, count(*)::int as used from loupe.rate_events
-        where visitor_hash = ${who.hash} and at > now() - interval '1 hour'
-          and kind in ${db(kinds as RateKind[])}
-        group by 1`;
-      for (const row of rows) zero[row.kind] = row.used;
+      const rows = await database()
+        .selectFrom("loupe.rate_events")
+        .select((eb) => [
+          "kind",
+          eb.cast<number>(eb.fn.countAll(), "integer").as("used"),
+        ])
+        .where("visitor_hash", "=", who.hash)
+        .where("at", ">", sql<string>`now() - interval '1 hour'`)
+        .where("kind", "in", [...kinds])
+        .groupBy("kind")
+        .execute();
+      for (const row of rows) zero[row.kind as RateKind] = row.used;
       return zero;
     },
   };
@@ -665,19 +861,30 @@ export function loupeRateLimiter(
 // The Toolkit snapshot ---------------------------------------------------------------
 
 export async function snapshotFor(hash: string): Promise<string | null> {
-  const rows = await pool()<{ snapshot_id: string }[]>`
-    select snapshot_id from loupe.toolkit_snapshots where requirements_hash = ${hash}`;
-  return rows[0]?.snapshot_id ?? null;
+  const row = await database()
+    .selectFrom("loupe.toolkit_snapshots")
+    .select("snapshot_id")
+    .where("requirements_hash", "=", hash)
+    .executeTakeFirst();
+  return row?.snapshot_id ?? null;
 }
 
 export async function saveSnapshot(hash: string, snapshotId: string) {
-  await pool()`
-    insert into loupe.toolkit_snapshots (requirements_hash, snapshot_id)
-    values (${hash}, ${snapshotId})
-    on conflict (requirements_hash)
-    do update set snapshot_id = excluded.snapshot_id, created_at = now()`;
+  await database()
+    .insertInto("loupe.toolkit_snapshots")
+    .values({ requirements_hash: hash, snapshot_id: snapshotId })
+    .onConflict((conflict) =>
+      conflict.column("requirements_hash").doUpdateSet((eb) => ({
+        snapshot_id: eb.ref("excluded.snapshot_id"),
+        created_at: sql<string>`now()`,
+      })),
+    )
+    .execute();
 }
 
 export async function forgetSnapshot(hash: string) {
-  await pool()`delete from loupe.toolkit_snapshots where requirements_hash = ${hash}`;
+  await database()
+    .deleteFrom("loupe.toolkit_snapshots")
+    .where("requirements_hash", "=", hash)
+    .execute();
 }
