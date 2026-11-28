@@ -1,6 +1,8 @@
 import "server-only";
+import type { UpdateObject } from "kysely";
+import { type DB, database, jsonb, type Row, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import type { Owner } from "@/features/access/domain/owner";
-import { db as sql } from "@/server/postgres";
 import {
   DEFAULT_RULEBOOK,
   type DocumentSource,
@@ -22,6 +24,14 @@ import {
 
 export type { RunRow, StoredEvent, UploadRow } from "./run-row";
 export { isOver, isUuid, toSummary } from "./run-row";
+
+/*
+ * Rows are read as the table has them and handed out as `RunRow` /
+ * `UploadRow`: the same columns, with the jsonb and text columns in the
+ * shapes this repository wrote (`run-row.ts`).
+ */
+const asRun = (row: Row<"name_extraction.runs">) => row as RunRow;
+const asUpload = (row: Row<"name_extraction.uploads">) => row as UploadRow;
 
 // Runs ------------------------------------------------------------------------------
 
@@ -45,22 +55,23 @@ export async function createRun(input: {
     activePerOwner: number;
   } | null;
 }): Promise<{ runId: string } | { refusal: string }> {
-  const db = sql();
-  const [row] = await db<{ run_id: string | null; refusal: string | null }[]>`
+  // `name_extraction.create_run` returns table(run_id uuid, refusal text).
+  const { rows } = await sql<{ run_id: string | null; refusal: string | null }>`
     select run_id, refusal from name_extraction.create_run(
       p_owner => ${input.owner}::text,
       p_visitor_hash => ${input.visitorHash}::text,
       p_title => ${input.title.slice(0, 200)}::text,
       p_pages => ${input.pages}::integer,
-      p_source => ${db.json(input.source as never)}::jsonb,
-      p_models => ${db.json(input.models as never)}::jsonb,
+      p_source => ${jsonb(input.source)},
+      p_models => ${jsonb(input.models)},
       p_rulebook_version => ${input.rulebookVersion}::integer,
-      p_rulebook => ${db.json(input.rulebook as never)}::jsonb,
+      p_rulebook => ${jsonb(input.rulebook)},
       p_per_owner_per_day => ${input.limits?.perOwnerPerDay ?? null}::integer,
       p_per_visitor_per_hour => ${input.limits?.perVisitorPerHour ?? null}::integer,
       p_active_per_owner => ${input.limits?.activePerOwner ?? null}::integer
     )
-  `;
+  `.execute(database());
+  const row = rows[0];
   if (row?.run_id) return { runId: row.run_id };
   return { refusal: row?.refusal ?? "The run could not be started." };
 }
@@ -79,25 +90,35 @@ const RUN_PATCH_COLUMNS = [
 ] as const;
 
 type RunPatch = Partial<Pick<RunRow, (typeof RUN_PATCH_COLUMNS)[number]>>;
+/** What an update of a Run sets: values, or expressions (`jsonb(...)`). */
+type RunUpdate = UpdateObject<DB, "name_extraction.runs">;
 
 /**
- * A patch as column values for `set ${db(values)}`: only the allowlisted
- * columns, undefined keys dropped (as the Data API's JSON body dropped them),
- * and the jsonb columns sent as JSON (an array would otherwise go as a
- * Postgres array). A null stays SQL null, not JSON `null`.
+ * A patch as the values an update sets: only the allowlisted columns,
+ * undefined keys dropped (as the Data API's JSON body dropped them), and the
+ * jsonb columns sent as JSON (an array would otherwise go as a Postgres
+ * array). A null stays SQL null, not JSON `null`.
  */
-function runSetValues(patch: RunPatch) {
-  const db = sql();
-  const values: Record<string, unknown> = {};
-  for (const column of RUN_PATCH_COLUMNS) {
-    const value = patch[column];
-    if (value === undefined) continue;
-    values[column] =
-      (column === "names" || column === "score") && value !== null
-        ? db.json(value as never)
-        : value;
-  }
-  return values;
+function runSetValues(patch: RunPatch): RunUpdate {
+  const json = (value: Json | undefined) =>
+    value === undefined ? undefined : value === null ? null : jsonb(value);
+  // Every allowlisted column, so a new one cannot be left out here.
+  const values: Required<{
+    [column in (typeof RUN_PATCH_COLUMNS)[number]]: RunUpdate[column];
+  }> = {
+    status: patch.status,
+    workflow_run_id: patch.workflow_run_id,
+    names: json(patch.names),
+    score: json(patch.score),
+    error: patch.error,
+    ended_at: patch.ended_at,
+    cost_usd: patch.cost_usd,
+    gate_passed: patch.gate_passed,
+    stopped_by: patch.stopped_by,
+  };
+  return Object.fromEntries(
+    Object.entries(values).filter(([, value]) => value !== undefined),
+  );
 }
 
 export async function updateRun(
@@ -117,11 +138,11 @@ export async function updateRun(
 ) {
   const values = runSetValues(patch);
   if (Object.keys(values).length === 0) return;
-  const db = sql();
-  await db`
-    update name_extraction.runs set ${db(values as never)}
-    where id = ${runId}
-  `;
+  await database()
+    .updateTable("name_extraction.runs")
+    .set(values)
+    .where("id", "=", runId)
+    .execute();
 }
 
 /**
@@ -144,26 +165,30 @@ export async function endRunIfGoing(
     >
   >,
 ): Promise<boolean> {
-  const db = sql();
   const values = runSetValues({
     ...patch,
     ended_at: new Date().toISOString(),
   });
-  const ended = await db<{ id: string }[]>`
-    update name_extraction.runs set ${db(values as never)}
-    where id = ${runId} and status in ('queued', 'running')
-    returning id
-  `;
+  const ended = await database()
+    .updateTable("name_extraction.runs")
+    .set(values)
+    .where("id", "=", runId)
+    .where("status", "in", [sql.lit("queued"), sql.lit("running")])
+    .returning("id")
+    .execute();
   return ended.length > 0;
 }
 
 /** A Run by id, with no Owner check: for the workflow and the stream only. */
 export async function getRunRow(runId: string): Promise<RunRow | null> {
   if (!isUuid(runId)) return null;
-  const [run] = await sql()<RunRow[]>`
-    select * from name_extraction.runs where id = ${runId} limit 1
-  `;
-  return run ?? null;
+  const run = await database()
+    .selectFrom("name_extraction.runs")
+    .selectAll()
+    .where("id", "=", runId)
+    .limit(1)
+    .executeTakeFirst();
+  return run ? asRun(run) : null;
 }
 
 /** A Run, if the Owner owns it. */
@@ -172,45 +197,48 @@ export async function ownedRun(
   runId: string,
 ): Promise<RunRow | null> {
   if (!isUuid(runId)) return null;
-  const [run] = await sql()<RunRow[]>`
-    select * from name_extraction.runs
-    where id = ${runId} and owner = ${owner}
-    limit 1
-  `;
-  return run ?? null;
+  const run = await database()
+    .selectFrom("name_extraction.runs")
+    .selectAll()
+    .where("id", "=", runId)
+    .where("owner", "=", owner)
+    .limit(1)
+    .executeTakeFirst();
+  return run ? asRun(run) : null;
 }
 
 export async function runsOf(owner: Owner, limit = 50): Promise<RunRow[]> {
-  return [
-    ...(await sql()<RunRow[]>`
-      select * from name_extraction.runs
-      where owner = ${owner}
-      order by started_at desc
-      limit ${limit}
-    `),
-  ];
+  const runs = await database()
+    .selectFrom("name_extraction.runs")
+    .selectAll()
+    .where("owner", "=", owner)
+    .orderBy("started_at", "desc")
+    .limit(limit)
+    .execute();
+  return runs.map(asRun);
 }
 
 /** Whether a Run was stopped: the workflow checks it between turns. */
 export async function runStatus(runId: string): Promise<RunStatus | null> {
-  const [row] = await sql()<{ status: RunStatus }[]>`
-    select status from name_extraction.runs where id = ${runId} limit 1
-  `;
-  return row?.status ?? null;
+  const row = await database()
+    .selectFrom("name_extraction.runs")
+    .select("status")
+    .where("id", "=", runId)
+    .limit(1)
+    .executeTakeFirst();
+  return (row?.status as RunStatus | undefined) ?? null;
 }
 
 // Events (the Audit trail) ------------------------------------------------------------
 
-type EventRow = {
-  seq: number | string;
-  at: string;
-  type: string;
-  payload: Record<string, unknown>;
-};
+type EventRow = Pick<
+  Row<"name_extraction.run_events">,
+  "seq" | "at" | "type" | "payload"
+>;
 
 const toEvent = (row: EventRow): StoredEvent =>
   ({
-    ...row.payload,
+    ...(row.payload as Record<string, unknown>),
     type: row.type,
     at: Date.parse(row.at),
     seq: Number(row.seq),
@@ -222,18 +250,19 @@ export async function insertEvents(
   events: (RunEventInput & { at?: number })[],
 ) {
   if (events.length === 0) return;
-  const db = sql();
   // One multi-row insert: the rows take their seqs in this order.
-  const values = events.map(({ type, at, ...payload }) => ({
-    run_id: runId,
-    type,
-    at: new Date(at ?? Date.now()).toISOString(),
-    payload: db.json(payload as never),
-  }));
-  await db`
-    insert into name_extraction.run_events
-    ${db(values as never, "run_id", "type", "at", "payload")}
-  `;
+  await database()
+    .insertInto("name_extraction.run_events")
+    .values(
+      events.map(({ type, at, ...payload }) => ({
+        run_id: runId,
+        type,
+        at: new Date(at ?? Date.now()).toISOString(),
+        // Sent as JSON text; a tool call's `input` is whatever the model sent.
+        payload: jsonb(payload as Json),
+      })),
+    )
+    .execute();
 }
 
 /** A Run's events after a cursor, in order. */
@@ -242,12 +271,14 @@ export async function eventsAfter(
   afterSeq: number,
   limit = 500,
 ): Promise<StoredEvent[]> {
-  const page = await sql()<EventRow[]>`
-    select seq, at, type, payload from name_extraction.run_events
-    where run_id = ${runId} and seq > ${afterSeq}
-    order by seq asc
-    limit ${limit}
-  `;
+  const page = await database()
+    .selectFrom("name_extraction.run_events")
+    .select(["seq", "at", "type", "payload"])
+    .where("run_id", "=", runId)
+    .where("seq", ">", afterSeq)
+    .orderBy("seq", "asc")
+    .limit(limit)
+    .execute();
   return page.map(toEvent);
 }
 
@@ -268,12 +299,14 @@ export async function allEvents(runId: string, max = 20_000) {
 export async function latestNames(
   runId: string,
 ): Promise<ExtractedName[] | null> {
-  const [row] = await sql()<EventRow[]>`
-    select seq, at, type, payload from name_extraction.run_events
-    where run_id = ${runId} and type = 'names'
-    order by seq desc
-    limit 1
-  `;
+  const row = await database()
+    .selectFrom("name_extraction.run_events")
+    .select(["seq", "at", "type", "payload"])
+    .where("run_id", "=", runId)
+    .where("type", "=", sql.lit("names"))
+    .orderBy("seq", "desc")
+    .limit(1)
+    .executeTakeFirst();
   if (!row) return null;
   const event = toEvent(row);
   return event.type === "names" && Array.isArray(event.names)
@@ -293,39 +326,37 @@ export async function recordModelCall(input: {
   costUsd: number;
   latencyMs: number;
 }) {
-  await sql()`
-    insert into name_extraction.model_calls (
-      run_id, purpose, model, input_tokens, output_tokens,
-      cached_input_tokens, cost_usd, latency_ms
-    ) values (
-      ${input.runId},
-      ${input.purpose},
-      ${input.model},
-      ${Math.max(0, Math.round(input.inputTokens))},
-      ${Math.max(0, Math.round(input.outputTokens))},
-      ${Math.max(0, Math.round(input.cachedInputTokens))},
-      ${Math.max(0, input.costUsd)},
-      ${Math.max(0, Math.round(input.latencyMs))}
-    )
-  `;
+  await database()
+    .insertInto("name_extraction.model_calls")
+    .values({
+      run_id: input.runId,
+      purpose: input.purpose,
+      model: input.model,
+      input_tokens: Math.max(0, Math.round(input.inputTokens)),
+      output_tokens: Math.max(0, Math.round(input.outputTokens)),
+      cached_input_tokens: Math.max(0, Math.round(input.cachedInputTokens)),
+      cost_usd: Math.max(0, input.costUsd),
+      latency_ms: Math.max(0, Math.round(input.latencyMs)),
+    })
+    .execute();
 }
 
 /** What a Run's model calls cost so far, in USD. */
 export async function runSpend(runId: string) {
-  const calls = await sql()<{ cost_usd: string | number }[]>`
-    select cost_usd from name_extraction.model_calls where run_id = ${runId}
-  `;
+  const calls = await database()
+    .selectFrom("name_extraction.model_calls")
+    .select("cost_usd")
+    .where("run_id", "=", runId)
+    .execute();
   return calls.reduce((sum, call) => sum + (Number(call.cost_usd) || 0), 0);
 }
 
 // Rulebooks -------------------------------------------------------------------------------
 
-type RulebookRow = {
-  version: number;
-  rulebook: unknown;
-  note: string | null;
-  created_at: string;
-};
+type RulebookRow = Pick<
+  Row<"name_extraction.rulebooks">,
+  "version" | "rulebook" | "note" | "created_at"
+>;
 
 export const DEFAULT_VERSION: RulebookVersion = {
   version: 0,
@@ -347,12 +378,13 @@ function toVersion(row: RulebookRow): RulebookVersion | null {
 
 /** The Owner's current Rulebook: their latest version, or the default (version 0). */
 export async function currentRulebook(owner: Owner): Promise<RulebookVersion> {
-  const [row] = await sql()<RulebookRow[]>`
-    select version, rulebook, note, created_at from name_extraction.rulebooks
-    where owner = ${owner}
-    order by version desc
-    limit 1
-  `;
+  const row = await database()
+    .selectFrom("name_extraction.rulebooks")
+    .select(["version", "rulebook", "note", "created_at"])
+    .where("owner", "=", owner)
+    .orderBy("version", "desc")
+    .limit(1)
+    .executeTakeFirst();
   return (row && toVersion(row)) ?? DEFAULT_VERSION;
 }
 
@@ -361,12 +393,13 @@ export async function rulebookVersions(
   owner: Owner,
   limit = 100,
 ): Promise<RulebookVersion[]> {
-  const saved = await sql()<RulebookRow[]>`
-    select version, rulebook, note, created_at from name_extraction.rulebooks
-    where owner = ${owner}
-    order by version desc
-    limit ${limit}
-  `;
+  const saved = await database()
+    .selectFrom("name_extraction.rulebooks")
+    .select(["version", "rulebook", "note", "created_at"])
+    .where("owner", "=", owner)
+    .orderBy("version", "desc")
+    .limit(limit)
+    .execute();
   return [...saved.flatMap((row) => toVersion(row) ?? []), DEFAULT_VERSION];
 }
 
@@ -381,15 +414,19 @@ export async function insertRulebook(
   note: string | null,
   perOwnerPerDay: number | null,
 ): Promise<{ version: number } | { refusal: string }> {
-  const db = sql();
-  const [row] = await db<{ version: number | null; refusal: string | null }[]>`
+  // `name_extraction.save_rulebook` returns table(version integer, refusal text).
+  const { rows } = await sql<{
+    version: number | null;
+    refusal: string | null;
+  }>`
     select version, refusal from name_extraction.save_rulebook(
       p_owner => ${owner}::text,
-      p_rulebook => ${db.json(rulebook as never)}::jsonb,
+      p_rulebook => ${jsonb(rulebook)},
       p_note => ${note}::text,
       p_per_owner_per_day => ${perOwnerPerDay}::integer
     )
-  `;
+  `.execute(database());
+  const row = rows[0];
   if (row?.version) return { version: row.version };
   return { refusal: row?.refusal ?? "The Rulebook could not be saved." };
 }
@@ -403,13 +440,16 @@ export async function insertUpload(input: {
   pages: number;
   storagePath: string;
 }) {
-  await sql()`
-    insert into name_extraction.uploads (id, owner, title, pages, storage_path)
-    values (
-      ${input.id}, ${input.owner}, ${input.title}, ${input.pages},
-      ${input.storagePath}
-    )
-  `;
+  await database()
+    .insertInto("name_extraction.uploads")
+    .values({
+      id: input.id,
+      owner: input.owner,
+      title: input.title,
+      pages: input.pages,
+      storage_path: input.storagePath,
+    })
+    .execute();
 }
 
 export async function ownedUpload(
@@ -417,27 +457,34 @@ export async function ownedUpload(
   uploadId: string,
 ): Promise<UploadRow | null> {
   if (!isUuid(uploadId)) return null;
-  const [row] = await sql()<UploadRow[]>`
-    select * from name_extraction.uploads
-    where id = ${uploadId} and owner = ${owner}
-    limit 1
-  `;
-  return row ?? null;
+  const row = await database()
+    .selectFrom("name_extraction.uploads")
+    .selectAll()
+    .where("id", "=", uploadId)
+    .where("owner", "=", owner)
+    .limit(1)
+    .executeTakeFirst();
+  return row ? asUpload(row) : null;
 }
 
 /** An Upload by id with no Owner check: for the workflow, which got the id from an owned Run. */
 export async function getUpload(uploadId: string): Promise<UploadRow | null> {
   if (!isUuid(uploadId)) return null;
-  const [row] = await sql()<UploadRow[]>`
-    select * from name_extraction.uploads where id = ${uploadId} limit 1
-  `;
-  return row ?? null;
+  const row = await database()
+    .selectFrom("name_extraction.uploads")
+    .selectAll()
+    .where("id", "=", uploadId)
+    .limit(1)
+    .executeTakeFirst();
+  return row ? asUpload(row) : null;
 }
 
 export async function countUploadsSince(owner: Owner, since: Date) {
-  const [row] = await sql()<{ count: number }[]>`
-    select count(*)::int as count from name_extraction.uploads
-    where owner = ${owner} and created_at >= ${since.toISOString()}::timestamptz
-  `;
+  const row = await database()
+    .selectFrom("name_extraction.uploads")
+    .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("count"))
+    .where("owner", "=", owner)
+    .where("created_at", ">=", since.toISOString())
+    .executeTakeFirst();
   return row?.count ?? 0;
 }

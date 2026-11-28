@@ -3,6 +3,7 @@
  * from a row. Pure, so the services and their tests use them without the
  * database.
  */
+import type { Row } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import {
   DEFAULT_MODELS,
@@ -22,37 +23,40 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (value: unknown): value is string =>
   typeof value === "string" && UUID.test(value);
 
-export type RunRow = {
-  id: string;
+/**
+ * A Run as stored: the columns of `name_extraction.runs`, with its jsonb and
+ * text columns in the shapes this feature writes (`toSummary` re-checks the
+ * Models; the rest is only ever written by this repository).
+ * `gate_passed` is the Done gate's verdict at the end (null when ended
+ * outside the workflow); `stopped_by` why the harness wound a completed Run
+ * up early, if it did.
+ */
+export type RunRow = Omit<
+  Row<"name_extraction.runs">,
+  | "owner"
+  | "source"
+  | "status"
+  | "models"
+  | "rulebook"
+  | "cost_usd"
+  | "names"
+  | "score"
+  | "stopped_by"
+> & {
   owner: Owner;
-  title: string;
-  pages: number;
   source: DocumentSource;
   status: RunStatus;
   models: ModelChoice;
-  rulebook_version: number;
   rulebook: Rulebook;
-  workflow_run_id: string | null;
+  /** numeric: read as a string, written as a number. */
   cost_usd: string | number;
   names: ExtractedName[];
   score: Score | null;
-  error: string | null;
-  /** The Done gate's verdict at the end; null when ended outside the workflow. */
-  gate_passed: boolean | null;
-  /** Why the harness wound a completed Run up early, if it did. */
   stopped_by: StopReason | null;
-  visitor_hash: string;
-  started_at: string;
-  ended_at: string | null;
 };
 
-export type UploadRow = {
-  id: string;
+export type UploadRow = Omit<Row<"name_extraction.uploads">, "owner"> & {
   owner: Owner;
-  title: string;
-  pages: number;
-  storage_path: string;
-  created_at: string;
 };
 
 /** An Audit trail event with its seq: the cursor a stream resumes from. */
