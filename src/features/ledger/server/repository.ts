@@ -1,4 +1,5 @@
 import "server-only";
+import { jsonBuildObject } from "kysely/helpers/postgres";
 import { database, jsonb, type Row, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import type { AskSessionView, StoredBuild } from "../domain/build-events";
@@ -70,20 +71,22 @@ export async function loadAskSession(
               .selectFrom("ledger.builds as b")
               // json_agg's own `order by`: the Builds in position order.
               .select((inner) =>
-                sql<BuildRow[]>`json_agg(
-                  json_build_object(
-                    'id', ${inner.ref("b.id")},
-                    'position', ${inner.ref("b.position")},
-                    'question', ${inner.ref("b.question")},
-                    'build_plan', ${inner.ref("b.build_plan")},
-                    'created_at', ${inner.ref("b.created_at")}
+                inner.fn
+                  .jsonAgg(
+                    jsonBuildObject({
+                      id: inner.ref("b.id"),
+                      position: inner.ref("b.position"),
+                      question: inner.ref("b.question"),
+                      build_plan: inner.ref("b.build_plan"),
+                      created_at: inner.ref("b.created_at"),
+                    }),
                   )
-                  order by ${inner.ref("b.position")}
-                )`.as("builds"),
+                  .orderBy("b.position")
+                  .as("builds"),
               )
               .whereRef("b.ask_session_id", "=", "s.id")
               .$asScalar(),
-            sql<BuildRow[]>`'[]'::json`,
+            sql<never[]>`'[]'::json`,
           )
           .as("builds"),
       ])
