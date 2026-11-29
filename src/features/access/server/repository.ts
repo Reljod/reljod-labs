@@ -80,6 +80,8 @@ export async function codeLooksGood(codeHash: string, userId: string | null) {
           .$if(userId !== null, (query) =>
             query.where("s.user_id", "<>", userId as string),
           )
+          .$asScalar()
+          .$notNull()
           .as("others"),
       ])
       .where("p.code_hash", "=", codeHash)
@@ -92,7 +94,7 @@ export async function codeLooksGood(codeHash: string, userId: string | null) {
     Date.parse(pass.expires_at) <= Date.now()
   )
     return false;
-  return (pass.others ?? 0) < pass.max_devices;
+  return pass.others < pass.max_devices;
 }
 
 /** Binds an Auth user to the pass the code names. Null when it is refused. */
