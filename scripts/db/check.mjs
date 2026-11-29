@@ -20,7 +20,9 @@
 //   7. Squawk finds nothing in a new migration (.squawk.toml);
 //   8. nothing reaches Postgres through raw postgres.js: only the typed
 //      client (src/db) and the pool under it (src/server/postgres.ts) import
-//      it, so every query is checked against the migrations.
+//      it, statically or with import(), so every query is checked against
+//      the migrations. Database tests (*.db.test.ts) may, for fixtures; a
+//      pool of its own (@/db/connect) only in e2e and the Bank's client.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -192,6 +194,7 @@ if (base) {
 }
 
 // 8. Raw postgres.js, nowhere but under the typed client.
+const POOL = new Set(["src/server/postgres.ts", "src/server/postgres.test.ts"]);
 const sources = git(
   "ls-files",
   "--cached",
@@ -203,17 +206,33 @@ const sources = git(
   "e2e",
 )
   .split("\n")
-  // src/db is the typed client itself; it is built on the shared pool.
-  // src/server/postgres.ts is that pool (postgres.js by definition).
   .filter(
     (p) =>
       /\.(ts|tsx|mts|mjs)$/.test(p) &&
-      !p.startsWith("scripts/db/") &&
+      // The typed client itself, built on the shared pool.
       !p.startsWith("src/db/") &&
-      !p.startsWith("src/server/postgres"),
+      // The shared pool (postgres.js by definition) and its unit test.
+      !POOL.has(p) &&
+      // Migration tooling talks to scratch databases, never through the app.
+      !p.startsWith("scripts/db/") &&
+      // Database tests set up and read back fixtures with plain SQL.
+      !p.endsWith(".db.test.ts"),
   );
-const RAW =
-  /from\s+["'](postgres|@\/server\/postgres|(?:\.{1,2}\/)+(?:[\w-]+\/)*db)["']/;
+// Code outside Next (the e2e suite, scripts) and the Bank, whose camelCase client needs
+// a pool of its own, may open a pool through @/db/connect; nothing else may.
+const OWN_POOL = (p) =>
+  p.startsWith("e2e/") ||
+  p.startsWith("scripts/") ||
+  p === "src/features/bank/core/client.ts";
+// A static `from "…"` or a dynamic `import("…")` of the module.
+const MODULE = String.raw`(?:from\s+|import\s*\(\s*)["']`;
+const REL = String.raw`(?:\.{1,2}\/)+(?:[\w-]+\/)*`;
+const RAW = new RegExp(
+  String.raw`${MODULE}(?:postgres|@\/server\/postgres|${REL}(?:server\/)?postgres|${REL}db)["']`,
+);
+const CONNECT = new RegExp(
+  String.raw`${MODULE}(?:@\/db\/connect|${REL}db\/connect)["']`,
+);
 const raw = new Set();
 for (const path of sources) {
   let text = "";
@@ -222,7 +241,7 @@ for (const path of sources) {
   } catch {
     continue;
   }
-  if (RAW.test(text)) raw.add(path);
+  if (RAW.test(text) || (CONNECT.test(text) && !OWN_POOL(path))) raw.add(path);
 }
 for (const path of raw) {
   fail(

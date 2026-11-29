@@ -114,7 +114,7 @@ await database().transaction().execute(async (trx) => {
 
 ### No raw postgres.js
 
-Every query in the repo went through the typed client by 2026-11-29 (the ports in PRs #97 to #100). `scripts/db/check.mjs` refuses any file that imports `postgres` or `@/server/postgres` outside `src/db/` and the pool itself, so a query whose rows nothing checks cannot come back. A unit test fakes the database with `recordingDatabase()` (`src/db/testing.ts`), which records each statement compiled as Postgres receives it; a repository's real behaviour is tested by its `*.db.test.ts` against a fresh database (`pnpm test:demo-db`, `pnpm test:bank-db`).
+Every query in the repo went through the typed client by 2026-11-29 (the ports in PRs #97 to #100). `scripts/db/check.mjs` refuses any file that imports `postgres` or `@/server/postgres` (statically or with `import()`) outside `src/db/` and the pool itself, so a query whose rows nothing checks cannot come back. Two exceptions: a `*.db.test.ts` may use the raw pool to set up and read back fixtures, and only e2e, `scripts/` and the Bank's client may open a pool of their own through `@/db/connect`. A unit test fakes the database with `recordingDatabase()` (`src/db/testing.ts`), which records each statement compiled as Postgres receives it; a repository's real behaviour is tested by its `*.db.test.ts` against a fresh database (`pnpm test:demo-db`, `pnpm test:bank-db`).
 
 ## Local databases
 

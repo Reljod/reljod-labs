@@ -206,6 +206,9 @@ const OWNER_PREDICATES = [
   // Not `${owner}`: a value in a SQL template, counted by `owner =` before it.
   /(?:^|(?<!\$)\{|[(,])\s*owner\s*(?=,|\}|$)/gi,
 ];
+/** An Owner filter in the builder form: `.where("owner", …)`, `.whereRef("x.owner", …)`, `.on("owner", …)`. */
+const OWNER_FILTER =
+  /\.(?:where|whereRef|on|onRef)\(\s*["'`](?:[a-z_][a-z0-9_]*\.)?owner["'`]/i;
 /**
  * Reading the environment: `process` used as a value (`process.env`,
  * `process["env"]`, `= process`, `(process)`), `node:process`, other
@@ -334,6 +337,18 @@ export function contentFindings(files) {
         path,
         why: `removes ${lost} Owner predicate(s) (owner = / owner: / .where("owner", "=", …) / { owner })`,
       });
+    }
+    // The net count above can be offset by an unrelated `owner` argument
+    // added elsewhere, so a removed Owner filter in the builder form must
+    // come back as the same line (moved or reindented is fine).
+    const filters = (lines) =>
+      lines.filter((line) => OWNER_FILTER.test(line)).map((l) => l.trim());
+    const kept = filters(added);
+    for (const line of filters(removed)) {
+      const at = kept.indexOf(line);
+      if (at === -1) {
+        out.push({ path, why: `removes an Owner filter: ${line}` });
+      } else kept.splice(at, 1);
     }
   }
   return out;

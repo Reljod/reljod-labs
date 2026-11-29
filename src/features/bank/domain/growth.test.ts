@@ -326,6 +326,15 @@ describe("the Growth guard's content checks", () => {
       "src/features/bank/core/write-ops.ts",
       hunk("       .values({", "-        owner,", "         kind: input.kind,"),
     ],
+    // A removed filter offset by an unrelated `owner` argument elsewhere.
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '-    .where("owner", "=", ctx.owner)',
+        '+    .where("id", "=", input.goalId)',
+        "+  await audit(ctx.tx, owner, input.goalId);",
+      ),
+    ],
     [
       "src/features/bank/core/reads.ts",
       hunk(

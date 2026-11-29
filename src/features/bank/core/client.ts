@@ -131,7 +131,9 @@ export async function inSavepoint<T>(
   try {
     return await work();
   } catch (error) {
-    await sql`rollback to savepoint ${savepoint}`.execute(tx);
+    // The work's error is the one to classify. If the rollback fails too (the
+    // connection is gone), the transaction fails anyway; keep the first error.
+    await sql`rollback to savepoint ${savepoint}`.execute(tx).catch(() => {});
     throw error;
   }
 }
