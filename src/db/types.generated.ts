@@ -40,7 +40,6 @@ export interface AccessDdlLog {
   at: Generated<string>;
   command_tag: string;
   id: Generated<number>;
-  migrating: boolean;
   object_identity: string | null;
   object_type: string | null;
   session_role: Generated<string>;

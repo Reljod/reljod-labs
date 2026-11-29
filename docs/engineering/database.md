@@ -71,7 +71,7 @@ There is no `atlas migrate down`: Atlas plans a revert by replaying the files in
 `20261128191100_ddl_guard.sql` installs two event triggers on the live project (and every fresh database). Any `CREATE`, `ALTER`, `DROP`, `COMMENT` on an object in an app schema, and any `GRANT`, `REVOKE` or `ALTER DEFAULT PRIVILEGES`, is refused unless a migration run is in progress, which it detects by Atlas's advisory lock (`pg_advisory_lock(2686470616)`, held for a whole `atlas migrate apply`). The error says to write a migration.
 
 - Not guarded: Supabase's own roles (Auth, Storage, Realtime migrate their schemas), Supabase's schemas and `public`, temporary tables, objects an extension creates.
-- Every change it allows goes into `access.ddl_log` (append-only): who, which application, what, and whether a migration run held the lock.
+- Every change it allows goes into `access.ddl_log` (append-only): who, which application and what (only changes made during a migration run get in).
 - It stops accidents: an agent or a person changing the live schema in passing. It does not stop someone determined: they can take that lock themselves or drop the trigger (event triggers do not fire on event-trigger commands). Both show up in the nightly drift check, which compares the triggers too.
 - The pinned Atlas version is part of the contract: `guard.test.mjs` fails if a new Atlas takes a different lock key. Bump `ATLAS_IMAGE` in `scripts/db/lib.mjs` only with that test green, and update the key in a new migration if it changed.
 
@@ -126,9 +126,9 @@ await database().transaction().execute(async (trx) => {
 1. **Environment `supabase-live`**: required reviewer (you), deployment branches `main` only, secret `LIVE_DATABASE_URL` = the session pooler URL (port 5432, `aws-…pooler.supabase.com`), never the transaction pooler (6543), because Atlas's lock needs a session.
 2. **Environment `supabase-readonly`**: deployment branches `main` only, no reviewer, secret `LIVE_READONLY_DATABASE_URL` for a role that can read everything and change nothing:
    ```sql
-   create role labs_drift login password '<generated>' in role pg_read_all_data;
+   create role labs_drift login bypassrls password '<generated>' in role pg_read_all_data;
    ```
-   (A role is a global object: event triggers do not see `create role`, and no migration should hold a password.)
+   `bypassrls` because the drift check reads seeded rows from tables with row level security (`cron.job` shows a role only its own jobs, and every app table has RLS); without it the check sees no rows and reports drift every night. Through the session pooler the user name is `labs_drift.<project-ref>`. (A role is a global object: event triggers do not see `create role`, and no migration should hold a password.)
 3. **Label `db-drift`** for the drift issue.
 4. Once: run `db-apply` with `baseline` (dry run, then for real), then `apply` (dry run, then for real) for the files after it.
 5. Make `db / rules` and `db / schema` required checks on `main`.

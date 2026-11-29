@@ -1,4 +1,4 @@
-h1:A4yY7AZq7d25bfdCdwyBMJC7Z/JdPzIGF6v/UR+AVmg=
+h1:ixtzJHhYSZmJ/YtRe9ivRadmpooj+xG/Rip0n4or1/k=
 20261128190000_baseline.sql h1:UvBKmzdAqocflzkJvz1Ao0gHiE1+JQslRBo9IBske/s=
 20261128190100_rate_hits_kind_created_indexes.sql h1:PAKifscf06JaTuWFQaNBesBDKZYZLsXPqjM0HIJrSpA=
 20261128190200_bank_rest_indexes.sql h1:GQXNAr9gThckrt9o920Tf6jEFePbI9ivcmnFyPVHJgE=
@@ -10,4 +10,4 @@ h1:A4yY7AZq7d25bfdCdwyBMJC7Z/JdPzIGF6v/UR+AVmg=
 20261128190800_client_manager_rest_indexes.sql h1:eGjFs5HXAiD3rBrVVrJs7VQQyi3bHS3j04cxDYpc87Q=
 20261128190900_name_extraction_rest_indexes.sql h1:rGbwlYiYXNA2VNM7AuBYoZas+4+2BNQy3+Rmh5aWLKY=
 20261128191000_fix_live_drift.sql h1:7BwsViTEdhXEaoblhp+SA28wNSysDzVS+AY3S1qVeNc=
-20261128191100_ddl_guard.sql h1:KrrC9yagkN6ioLr40pRM9+Jy62O9qwMF1243iYpmTNA=
+20261128191100_ddl_guard.sql h1:FWb9Mrvy/RrU1bZzot2tQK8R/W7QMLaY/lT7+11Bc2M=

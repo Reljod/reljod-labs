@@ -10,8 +10,10 @@
 //      drops *.sql, so a migration can silently stay behind);
 //   2. names are <14-digit version>_<snake_case>.sql;
 //   3. atlas.sum matches the files (Atlas refuses to apply otherwise);
+//   2b. there is at most one *_baseline.sql;
 //   4. a migration already on the base is never edited or deleted, except
-//      by a reset that moves it to supabase/archive/ and adds a baseline;
+//      by the one-time reset (a base with no baseline yet) that moves it to
+//      supabase/archive/ and adds the baseline;
 //   5. a new migration's version is above every version on the base, so
 //      files apply in the order they merge;
 //   6. a new migration enables row level security on every table it creates;
@@ -67,6 +69,13 @@ for (const file of files) {
     );
   seen.set(version(file), file);
 }
+// One baseline, ever: live.mjs records it as applied, and a second one would
+// be a way around checks 4 to 7.
+const baselines = files.filter((f) => /_baseline\.sql$/.test(f));
+if (baselines.length > 1)
+  fail(
+    `${baselines.join(", ")}: there is one baseline, ${baselines[0]}. Name the others for what they change.`,
+  );
 
 // 3. atlas.sum.
 let sum = "";
@@ -100,13 +109,23 @@ if (base) {
       .filter((c) => c.status === "A" && c.path.startsWith("supabase/archive/"))
       .map((c) => c.path.split("/").at(-1)),
   );
-  const addsBaseline = changes.some(
-    (c) => c.status === "A" && /_baseline\.sql$/.test(c.path),
-  );
   const baseFiles = git("ls-tree", "--name-only", base, `${MIGRATIONS_REL}/`)
     .split("\n")
     .map((p) => p.split("/").at(-1))
     .filter((f) => f?.endsWith(".sql"));
+  // The reset is a one-time exception: it holds only while the base has no
+  // baseline yet. Once one is merged, every later PR sees it on the base, so
+  // a new file named `*_baseline.sql` gets every check like any other.
+  const BASELINE_FILE = /^\d{14}_baseline\.sql$/;
+  const baseHasBaseline = baseFiles.some((f) => BASELINE_FILE.test(f));
+  const addsBaseline =
+    !baseHasBaseline &&
+    changes.some(
+      (c) =>
+        c.status === "A" &&
+        c.path.startsWith(`${MIGRATIONS_REL}/`) &&
+        BASELINE_FILE.test(c.path.split("/").at(-1)),
+    );
   const baseMax = baseFiles.map(version).sort().at(-1) ?? "";
 
   for (const { status, path } of changes) {
@@ -139,7 +158,7 @@ if (base) {
   // 6 and 7. New migrations only; the baseline is a dump of what was already live.
   const fresh = added
     .map((c) => c.path)
-    .filter((p) => !/_baseline\.sql$/.test(p));
+    .filter((p) => !(addsBaseline && BASELINE_FILE.test(p.split("/").at(-1))));
   for (const path of fresh) {
     const text = stripComments(readFileSync(join(ROOT, path), "utf8"));
     for (const [, table] of text.matchAll(

@@ -46,16 +46,18 @@ export type NewRow<T extends Table> = Insertable<DB[T]>;
 export type RowUpdate<T extends Table> = Updateable<DB[T]>;
 
 /**
- * A value for a `jsonb` column or argument, cast to jsonb (the pool sends it as JSON).
+ * A value for a `jsonb` column or argument.
  * Typed by what it carries, so a column overridden with its own JSON type
  * (scripts/db/types.mjs, JSON_COLUMNS) only takes that shape.
  */
 export function jsonb<T>(value: T): RawBuilder<T> {
-  // The value itself, not JSON text: postgres.js asks Postgres for each
-  // untyped parameter's type and serializes by it, so `$1::jsonb` gets
-  // JSON.stringify(value) once. Sending JSON.stringify(value) here would
-  // store a jsonb string holding the JSON (`"{\"a\":1}"`), not the object.
-  return sql<T>`${value}::jsonb`;
+  // JSON text cast through `text`, so the parameter's type is fixed whatever
+  // the value: postgres.js serializes by the type Postgres reports, sends a
+  // string to a `text` parameter as it is, and never encodes it a second
+  // time. (`${value}::jsonb` encodes objects once but sends a boolean, a Date
+  // or an array of either as its own type, which then fails or stores the
+  // wrong value.)
+  return sql<T>`${JSON.stringify(value) ?? null}::text::jsonb`;
 }
 
 export { sql };

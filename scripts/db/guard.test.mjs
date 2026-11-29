@@ -94,7 +94,7 @@ try {
   expect("access.ddl_log is append-only", () => {
     try {
       sql(
-        "insert into access.ddl_log (migrating, command_tag) values (false, 'probe'); update access.ddl_log set command_tag = 'x';",
+        "insert into access.ddl_log (command_tag) values ('probe'); update access.ddl_log set command_tag = 'x';",
       );
     } catch (error) {
       if (/append-only/.test(error.message)) return;
@@ -118,7 +118,7 @@ try {
       atlas(["migrate", "hash", "--dir", `file://${rel}/m`]);
       atlas(["migrate", "apply", "--dir", `file://${rel}/m`], { url: db.url });
       const logged = sql(
-        "select count(*) from access.ddl_log where object_identity = 'prism.guard_probe' and migrating;",
+        "select count(*) from access.ddl_log where object_identity = 'prism.guard_probe';",
       ).trim();
       if (Number(logged) < 1)
         throw new Error(`expected a ddl_log row, found ${logged}`);

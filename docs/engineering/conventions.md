@@ -149,3 +149,10 @@ When a signed token's string is a key (a hash recorded for single use, a cache k
 
 - Split `payload.signature` with a rest element and refuse when anything is left (`const [payload, signature, ...rest] = ...; if (rest.length) return null`).
 - Or key on the canonical form (the verified `payload.signature`), never the raw string the client sent.
+
+## An escape hatch for a one-time operation closes itself
+
+When a check gets an exception for something that happens once (a migration reset, a backfill, a data move), tie the exception to state that can only be true once, never to a name a later change can reuse. `scripts/db/check.mjs` first let any PR that added a `*_baseline.sql` delete merged migrations and skip the version-order, RLS and Squawk checks, so the Bank Growth routine could have named a migration `…_bank_baseline.sql` and got a table without row level security past CI.
+
+- Key the exception on the base ("the base has no baseline yet"), so it is gone for every PR after the one that uses it.
+- Add a rule that the thing stays unique (at most one baseline).

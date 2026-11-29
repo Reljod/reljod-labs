@@ -5,7 +5,7 @@
 -- touch), unless a migration run is in progress. A run is in progress while
 -- `atlas migrate apply` (or `migrate down`) holds its advisory lock: Atlas
 -- takes pg_advisory_lock(2686470616) on its own connection for the whole run
--- (pinned Atlas version, scripts/db/lib.mjs; scripts/db/guard.test.sh fails if
+-- (pinned Atlas version, scripts/db/lib.mjs; scripts/db/guard.test.mjs fails if
 -- the key changes). So the Supabase MCP's apply_migration and execute_sql,
 -- the dashboard's SQL and table editors, and the app's own connections are
 -- refused, and a migration applied by the db-apply workflow is not.
@@ -28,7 +28,6 @@ create table access.ddl_log (
   at timestamptz not null default now(),
   session_role text not null default session_user,
   application_name text not null default coalesce(current_setting('application_name', true), ''),
-  migrating boolean not null,
   command_tag text not null,
   object_type text,
   object_identity text
@@ -103,6 +102,7 @@ as $$
     where locktype = 'advisory'
       and classid = 0 and objid = 2686470616 and objsubid = 1
       and granted
+      and database = (select oid from pg_catalog.pg_database where datname = pg_catalog.current_database())
   );
 $$;
 
@@ -131,8 +131,8 @@ begin
         message = format('%s on %s refused: the schema changes only through a migration.', cmd.command_tag, coalesce(cmd.object_identity, 'a privilege')),
         hint = 'Add a file to supabase/migrations and let the db-apply workflow apply it (docs/engineering/database.md).';
     end if;
-    insert into access.ddl_log (migrating, command_tag, object_type, object_identity)
-    values (migrating, cmd.command_tag, cmd.object_type, cmd.object_identity);
+    insert into access.ddl_log (command_tag, object_type, object_identity)
+    values (cmd.command_tag, cmd.object_type, cmd.object_identity);
   end loop;
 end;
 $$;
@@ -159,8 +159,8 @@ begin
         message = format('DROP %s %s refused: the schema changes only through a migration.', obj.object_type, obj.object_identity),
         hint = 'Add a file to supabase/migrations and let the db-apply workflow apply it (docs/engineering/database.md).';
     end if;
-    insert into access.ddl_log (migrating, command_tag, object_type, object_identity)
-    values (migrating, 'DROP', obj.object_type, obj.object_identity);
+    insert into access.ddl_log (command_tag, object_type, object_identity)
+    values ('DROP', obj.object_type, obj.object_identity);
   end loop;
 end;
 $$;
