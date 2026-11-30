@@ -228,18 +228,37 @@ jobs:
       # branch's scope, where a pull request could poison it for main.
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install --with-deps chromium
+      # DATABASE_URL may also be its own environment secret: it then replaces
+      # any DATABASE_URL line in E2E_ENV, so the pooler URL can be rotated
+      # without re-pasting the whole file.
       - name: Write .env.local from the E2E_ENV secret and mask its values
         env:
           E2E_ENV: ${{ secrets.E2E_ENV }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$E2E_ENV" > .env.local
           node -e '
+            const fs = require("node:fs");
             const { parseEnv } = require("node:util");
-            const values = parseEnv(require("node:fs").readFileSync(".env.local", "utf8"));
+            const url = (process.env.DATABASE_URL ?? "").trim();
+            let text = process.env.E2E_ENV + "\n";
+            if (url) {
+              process.stdout.write(`::add-mask::${url}\n`);
+              text = text
+                .split("\n")
+                .filter((line) => !/^\s*(export\s+)?DATABASE_URL\s*=/.test(line))
+                .join("\n");
+              text += `\nDATABASE_URL=${JSON.stringify(url)}\n`;
+            }
+            fs.writeFileSync(".env.local", text);
+            const values = parseEnv(text);
             for (const value of Object.values(values))
               for (const line of value.split("\n"))
                 if (line.trim().length >= 6) process.stdout.write(`::add-mask::${line}\n`);
+            if (!values.DATABASE_URL?.trim()) {
+              process.stdout.write("::error::Set DATABASE_URL, in E2E_ENV or as its own secret on this environment.\n");
+              process.exit(1);
+            }
           '
       - name: Run the changed tests (CI builds and starts production)
         env:
