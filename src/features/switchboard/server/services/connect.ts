@@ -49,11 +49,14 @@ export function createConnectService(ports: SwitchboardPorts): ConnectService {
         const pass = await tokens.guestPass(claims.user);
         if (!pass || pass.id !== claims.pass) return false;
         return (
-          guestPassStatus({
-            expiresAt: pass.expires_at,
-            revokedAt: pass.revoked_at,
-            deletedAt: pass.deleted_at,
-          }) === "live"
+          guestPassStatus(
+            {
+              expiresAt: pass.expires_at,
+              revokedAt: pass.revoked_at,
+              deletedAt: pass.deleted_at,
+            },
+            ports.now(),
+          ) === "live"
         );
       }
     }

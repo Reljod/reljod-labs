@@ -48,7 +48,7 @@ async function Profile() {
         </p>
         <div className="flex flex-wrap gap-4">
           <ButtonLink href={GUESTS_PATH}>Open guest access</ButtonLink>
-          <ButtonLink href="/#demos" variant="secondary">
+          <ButtonLink href="/demos" variant="secondary">
             Go to the demos
           </ButtonLink>
         </div>
