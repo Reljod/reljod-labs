@@ -7,36 +7,50 @@ const db = vi.hoisted(() => ({
   error: null as { code?: string; message: string } | null,
 }));
 
-vi.mock("server-only", () => ({}));
-/* A stand-in for the postgres.js tagged template over the two tables:
-   it answers by which statement it is handed. */
-vi.mock("./db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./db")>();
-  const tag = async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    const text = strings.join("$");
+/* A stand-in for the typed client over the two tables: it compiles each
+   statement as the real one does and answers by which statement it is. */
+const fake = await vi.hoisted(async () =>
+  (await import("@/db/testing")).recordingDatabase(({ sql, parameters }) => {
+    const values = parameters as unknown[];
     if (db.error)
-      throw Object.assign(new Error(db.error.message), {
+      return Object.assign(new Error(db.error.message), {
         code: db.error.code,
       });
-    if (text.includes("select not_before from access.token_epochs")) {
+    if (
+      sql.startsWith(
+        'select "not_before" from "access"."token_epochs" where "owner" = $1',
+      )
+    ) {
       db.epochReads += 1;
       const value = db.epochs.get(values[0] as string);
       return value ? [{ not_before: value }] : [];
     }
-    if (text.includes("insert into access.token_epochs")) {
+    if (
+      sql.startsWith(
+        'insert into "access"."token_epochs" ("owner", "not_before")',
+      ) &&
+      sql.includes(
+        'on conflict ("owner") do update set "not_before" = "excluded"."not_before"',
+      )
+    ) {
       db.epochs.set(values[0] as string, values[1] as string);
       return [];
     }
-    if (text.includes("access.redeem_oauth_code(")) {
+    if (sql.includes("access.redeem_oauth_code(")) {
       const hash = values[0] as string;
       if (db.codes.has(hash)) return [{ redeemed: false }];
       db.codes.add(hash);
       return [{ redeemed: true }];
     }
-    throw new Error(`Unexpected statement: ${text}`);
-  };
-  return { ...actual, sql: () => tag };
-});
+    throw new Error(`Unexpected statement: ${sql}`);
+  }),
+);
+
+vi.mock("server-only", () => ({}));
+vi.mock("@/db", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/db")>()),
+  database: () => fake.db,
+}));
 
 import {
   disconnectMcpClientsOf,

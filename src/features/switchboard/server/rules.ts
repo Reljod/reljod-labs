@@ -1,7 +1,7 @@
 import "server-only";
+import { database } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
-import { jsonb, sql } from "./db";
-import { emit } from "./store";
+import { emit, json, lockWorkspace } from "./store";
 
 /**
  * Saves a checked edit of one Rule as its next Version, with its Event, under
@@ -19,24 +19,38 @@ export async function addRuleVersion(
   },
   max: number,
 ): Promise<number | null> {
-  return sql().begin(async (tx) => {
-    await tx`select 1 from switchboard.workspaces where owner = ${owner} for update`;
-    const [row] = await tx<{ latest: number | null; count: number }[]>`
-      select max(version) as latest, count(*)::int as count
-      from switchboard.rule_versions
-      where owner = ${owner} and rule_id = ${edit.ruleId}`;
-    if ((row?.count ?? 0) >= max) return null;
-    const next = Math.max(1, row?.latest ?? 1) + 1;
-    await tx`
-      insert into switchboard.rule_versions (owner, rule_id, version, enabled, params, note)
-      values (${owner}, ${edit.ruleId}, ${next}, ${edit.enabled},
-        ${jsonb(tx, edit.params)}, ${edit.note})`;
-    await emit(tx, owner, null, "owner", "rule.saved", {
-      ruleId: edit.ruleId,
-      version: next,
-      enabled: edit.enabled,
-      note: edit.note,
+  return database()
+    .transaction()
+    .execute(async (tx) => {
+      await lockWorkspace(tx, owner);
+      const row = await tx
+        .selectFrom("switchboard.rule_versions")
+        .select((eb) => [
+          eb.fn.max<number | null>("version").as("latest"),
+          eb.cast<number>(eb.fn.countAll(), "integer").as("count"),
+        ])
+        .where("owner", "=", owner)
+        .where("rule_id", "=", edit.ruleId)
+        .executeTakeFirst();
+      if ((row?.count ?? 0) >= max) return null;
+      const next = Math.max(1, row?.latest ?? 1) + 1;
+      await tx
+        .insertInto("switchboard.rule_versions")
+        .values({
+          owner,
+          rule_id: edit.ruleId,
+          version: next,
+          enabled: edit.enabled,
+          params: json(edit.params),
+          note: edit.note,
+        })
+        .execute();
+      await emit(tx, owner, null, "owner", "rule.saved", {
+        ruleId: edit.ruleId,
+        version: next,
+        enabled: edit.enabled,
+        note: edit.note,
+      });
+      return next;
     });
-    return next;
-  });
 }

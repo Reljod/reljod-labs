@@ -1,58 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LIMITS } from "../domain/guest-pass";
 
-type Query = { text: string; values: unknown[] };
-
-const state = vi.hoisted(() => ({
-  queries: [] as Query[],
-  /** Each statement takes the next answer: rows, or an error it throws. */
-  replies: [] as (unknown[] | Error)[],
-}));
-
-/* A stand-in for the postgres.js tagged template: it records each statement
-   (fragments flattened into it, parameters as $?) and answers in turn. */
+/* A stand-in for the typed client: it compiles each statement as the real one
+   does, records it, and answers in turn (rows, or an error it throws). */
+const fake = await vi.hoisted(async () =>
+  (await import("@/db/testing")).recordingDatabase(),
+);
 vi.mock("server-only", () => ({}));
 vi.mock("./supabase", () => ({ supabase: vi.fn() }));
-vi.mock("./db", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./db")>();
-  const isFragment = (value: unknown): value is Query =>
-    Boolean(value && typeof value === "object" && "fragment" in value);
-  const tag = (strings: TemplateStringsArray, ...values: unknown[]) => {
-    let text = strings[0] ?? "";
-    const flat: unknown[] = [];
-    values.forEach((value, i) => {
-      if (isFragment(value)) {
-        text += value.text;
-        flat.push(...value.values);
-      } else {
-        text += "$?";
-        flat.push(value);
-      }
-      text += strings[i + 1] ?? "";
-    });
-    const query = { text: text.replace(/\s+/g, " ").trim(), values: flat };
-    return {
-      fragment: true,
-      ...query,
-      // biome-ignore lint/suspicious/noThenProperty: a postgres.js query is a thenable
-      then(resolve: (rows: unknown[]) => void, reject: (e: unknown) => void) {
-        state.queries.push(query);
-        const reply = state.replies.shift() ?? [];
-        if (reply instanceof Error) reject(reply);
-        else resolve(reply);
-      },
-    };
-  };
-  // A transaction runs its statements on the same stand-in, between markers.
-  const begin = async (work: (tx: typeof tag) => Promise<unknown>) => {
-    state.queries.push({ text: "begin", values: [] });
-    const result = await work(tag);
-    state.queries.push({ text: "commit", values: [] });
-    return result;
-  };
-  return { ...actual, sql: () => Object.assign(tag, { begin }) };
-});
+vi.mock("@/db", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/db")>()),
+  database: () => fake.db,
+}));
 
+const { flat } = await import("@/db/testing");
 const {
   takeAttempt,
   settleAttempt,
@@ -61,22 +22,29 @@ const {
   replaceGuestCode,
 } = await import("./repository");
 
+/** The statements so far, whitespace collapsed. */
+const queries = () =>
+  fake.queries.map((query) => ({
+    text: flat(query.sql),
+    values: query.parameters,
+  }));
+
 function pgError(code: string, message: string) {
   return Object.assign(new Error(message), { code });
 }
 
 beforeEach(() => {
-  state.queries = [];
-  state.replies = [];
+  fake.queries.length = 0;
+  fake.replies.length = 0;
 });
 
 describe("takeAttempt", () => {
   it("asks the database to count and insert in one step, with the global cap for codes", async () => {
-    state.replies.push([{ id: 41 }]);
+    fake.replies.push([{ id: 41 }]);
     expect(await takeAttempt("v", "code")).toBe(41);
-    expect(state.queries).toHaveLength(1);
-    expect(state.queries[0]?.text).toContain("access.take_attempt(");
-    expect(state.queries[0]?.values).toEqual([
+    expect(queries()).toHaveLength(1);
+    expect(queries()[0]?.text).toContain("access.take_attempt(");
+    expect(queries()[0]?.values).toEqual([
       "v",
       "code",
       LIMITS.attemptWindowMinutes,
@@ -86,40 +54,40 @@ describe("takeAttempt", () => {
   });
 
   it("never puts the Host's sign-in under the global cap", async () => {
-    state.replies.push([{ id: 7 }]);
+    fake.replies.push([{ id: 7 }]);
     await takeAttempt("v", "sign_in");
-    expect(state.queries[0]?.values.at(-1)).toBeNull();
+    expect(queries()[0]?.values.at(-1)).toBeNull();
   });
 
   it("is refused when the database says so", async () => {
-    state.replies.push([{ id: null }]);
+    fake.replies.push([{ id: null }]);
     expect(await takeAttempt("v", "code")).toBeNull();
   });
 
   it("fails loudly on a database error", async () => {
-    state.replies.push(pgError("XX000", "down"));
+    fake.replies.push(pgError("XX000", "down"));
     await expect(takeAttempt("v", "code")).rejects.toThrow("down");
   });
 
   describe("before the migration is applied", () => {
     beforeEach(() => {
-      state.replies.push(pgError("42883", "function does not exist"));
+      fake.replies.push(pgError("42883", "function does not exist"));
     });
 
     it("refuses a visitor over the cap", async () => {
-      state.replies.push([{ mine: LIMITS.failedAttempts, everyone: 0 }]);
+      fake.replies.push([{ mine: LIMITS.failedAttempts, everyone: 0 }]);
       expect(await takeAttempt("v", "code")).toBeNull();
     });
 
     it("refuses a code when everyone together is over the global cap", async () => {
-      state.replies.push([
+      fake.replies.push([
         { mine: 0, everyone: LIMITS.globalFailedCodeAttempts },
       ]);
       expect(await takeAttempt("v", "code")).toBeNull();
     });
 
     it("never refuses the Host on the global count", async () => {
-      state.replies.push(
+      fake.replies.push(
         [{ mine: 0, everyone: LIMITS.globalFailedCodeAttempts }],
         [{ id: 3 }],
       );
@@ -127,12 +95,13 @@ describe("takeAttempt", () => {
     });
 
     it("records the try as failed and returns its id", async () => {
-      state.replies.push([{ mine: 0, everyone: 0 }], [{ id: 9 }]);
+      fake.replies.push([{ mine: 0, everyone: 0 }], [{ id: 9 }]);
       expect(await takeAttempt("v", "code")).toBe(9);
-      const insert = state.queries[2];
-      expect(insert?.text).toContain("insert into access.attempts");
-      expect(insert?.values).toEqual(["v", "code"]);
-      expect(insert?.text).toContain("false");
+      const insert = queries()[2];
+      expect(insert?.text).toContain('insert into "access"."attempts"');
+      // Recorded as failed: `succeeded` is sent as false.
+      expect(insert?.text).toContain('"succeeded"');
+      expect(insert?.values).toEqual(["v", "code", false]);
     });
   });
 });
@@ -140,34 +109,34 @@ describe("takeAttempt", () => {
 describe("settleAttempt", () => {
   it("marks that one try succeeded", async () => {
     await settleAttempt(5);
-    expect(state.queries[0]?.text).toBe(
-      "update access.attempts set succeeded = true where id = $?",
+    expect(queries()[0]?.text).toBe(
+      'update "access"."attempts" set "succeeded" = $1 where "id" = $2',
     );
-    expect(state.queries[0]?.values).toEqual([5]);
+    expect(queries()[0]?.values).toEqual([true, 5]);
   });
 });
 
 describe("endGuestSession", () => {
   it("deletes only that user's Guest session", async () => {
     await endGuestSession("u1");
-    expect(state.queries[0]?.text).toBe(
-      "delete from access.guest_sessions where user_id = $?::uuid",
+    expect(queries()[0]?.text).toBe(
+      'delete from "access"."guest_sessions" where "user_id" = $1',
     );
-    expect(state.queries[0]?.values).toEqual(["u1"]);
+    expect(queries()[0]?.values).toEqual(["u1"]);
   });
 });
 
 describe("replaceGuestCode", () => {
   it("signs out every device on the old code in the same transaction", async () => {
     await replaceGuestCode("p1", "new-hash");
-    expect(state.queries.map((query) => query.text)).toEqual([
+    expect(queries().map((query) => query.text)).toEqual([
       "begin",
-      "update access.guest_passes set code_hash = $? where id = $?::uuid and deleted_at is null",
-      "delete from access.guest_sessions where guest_pass_id = $?::uuid",
+      'update "access"."guest_passes" set "code_hash" = $1 where "id" = $2 and "deleted_at" is null',
+      'delete from "access"."guest_sessions" where "guest_pass_id" = $1',
       "commit",
     ]);
-    expect(state.queries[1]?.values).toEqual(["new-hash", "p1"]);
-    expect(state.queries[2]?.values).toEqual(["p1"]);
+    expect(queries()[1]?.values).toEqual(["new-hash", "p1"]);
+    expect(queries()[2]?.values).toEqual(["p1"]);
   });
 });
 
@@ -187,23 +156,23 @@ describe("codeLooksGood", () => {
       { ...live, deleted_at: "2026-11-27T00:00:00+00:00" },
       { ...live, expires_at: "2020-01-01T00:00:00+00:00" },
     ]) {
-      state.queries = [];
-      state.replies.push(pass ? [pass] : []);
+      fake.queries.length = 0;
+      fake.replies.push(pass ? [pass] : []);
       expect(await codeLooksGood("h", null)).toBe(false);
-      expect(state.queries).toHaveLength(1);
+      expect(queries()).toHaveLength(1);
     }
   });
 
   it("counts the other devices on the pass against its cap", async () => {
-    state.replies.push([{ ...live, others: 1 }]);
+    fake.replies.push([{ ...live, others: 1 }]);
     expect(await codeLooksGood("h", "u1")).toBe(true);
-    expect(state.queries).toHaveLength(1);
-    expect(state.queries[0]?.text).toContain("and s.user_id <> $?::uuid");
-    expect(state.queries[0]?.values).toEqual(["u1", "h"]);
+    expect(queries()).toHaveLength(1);
+    expect(queries()[0]?.text).toContain('and "s"."user_id" <> $1');
+    expect(queries()[0]?.values).toEqual(["u1", "h"]);
 
-    state.queries = [];
-    state.replies.push([{ ...live, others: 2 }]);
+    fake.queries.length = 0;
+    fake.replies.push([{ ...live, others: 2 }]);
     expect(await codeLooksGood("h", null)).toBe(false);
-    expect(state.queries[0]?.text).not.toContain("user_id");
+    expect(queries()[0]?.text).not.toContain("user_id");
   });
 });

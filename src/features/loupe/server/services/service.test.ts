@@ -264,6 +264,7 @@ describe("Loupe takes its caps before it spends", () => {
           storage_path: "u/x/y.pdf",
           forgery: null,
           created_at: "",
+          visitor_hash: "v",
         }),
       },
       store: { ...base.store, storedSize: async () => 10 },

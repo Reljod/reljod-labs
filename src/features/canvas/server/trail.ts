@@ -1,5 +1,6 @@
 import "server-only";
-import { type Db, db, jsonb } from "@/server/postgres";
+import { type Database, database, jsonb, type Row as RowOf } from "@/db";
+import type { Json } from "@/db/types.generated";
 import { isUuid } from "../domain/ids";
 import { LIMITS } from "../domain/limits";
 import {
@@ -11,23 +12,25 @@ import {
 } from "../domain/trail";
 import type { Caller, TrailInput, TrailRepository } from "./ports";
 
-type Row = {
-  id: number;
-  conversation_id: string | null;
-  question_id: string | null;
-  view_id: string | null;
-  board_id: string | null;
-  actor_kind: ActorKind;
-  action: TrailAction;
-  summary: string;
-  detail: Record<string, unknown>;
-  model: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cost_usd: string | null;
-  ms: number | null;
-  created_at: string;
-};
+type Row = Pick<RowOf<"canvas.events">, (typeof EVENT_COLUMNS)[number]>;
+
+const EVENT_COLUMNS = [
+  "id",
+  "conversation_id",
+  "question_id",
+  "view_id",
+  "board_id",
+  "actor_kind",
+  "action",
+  "summary",
+  "detail",
+  "model",
+  "input_tokens",
+  "output_tokens",
+  "cost_usd",
+  "ms",
+  "created_at",
+] as const;
 
 /** A timestamp as `toISOString()` writes it, whatever the pool parsed it into. */
 export const iso = (value: string | Date) => new Date(value).toISOString();
@@ -38,10 +41,11 @@ const eventOf = (row: Row): TrailEvent => ({
   questionId: row.question_id,
   viewId: row.view_id,
   boardId: row.board_id,
-  actorKind: row.actor_kind,
-  action: row.action,
+  // Written only through trailIn, which checks the action and the actor.
+  actorKind: row.actor_kind as ActorKind,
+  action: row.action as TrailAction,
   summary: row.summary,
-  detail: row.detail ?? {},
+  detail: (row.detail ?? {}) as Record<string, unknown>,
   model: row.model,
   inputTokens: row.input_tokens,
   outputTokens: row.output_tokens,
@@ -52,33 +56,34 @@ const eventOf = (row: Row): TrailEvent => ({
 
 /** Inside a transaction: the write and its event stand or fall together. */
 export async function trailIn(
-  tx: Db,
+  tx: Database,
   caller: Caller,
   input: TrailInput,
 ): Promise<number> {
   if (!isTrailAction(input.action))
     throw new Error(`Unknown Trail action "${String(input.action)}"`);
-  const [row] = await tx<{ id: number }[]>`
-    insert into canvas.events (
-      owner, conversation_id, question_id, view_id, board_id, actor_kind,
-      action, summary, detail, model, input_tokens, output_tokens, cost_usd, ms
-    ) values (
-      ${caller.owner},
-      ${isUuid(caller.conversationId) ? caller.conversationId : null},
-      ${isUuid(caller.questionId) ? caller.questionId : null},
-      ${isUuid(input.viewId) ? input.viewId : null},
-      ${isUuid(input.boardId) ? input.boardId : null},
-      ${input.actor ?? caller.actor},
-      ${input.action},
-      ${input.summary.slice(0, 300)},
-      ${jsonb(tx, redactDetail(input.detail))},
-      ${input.usage?.model ?? null},
-      ${input.usage ? Math.round(input.usage.inputTokens) : null},
-      ${input.usage ? Math.round(input.usage.outputTokens) : null},
-      ${input.usage?.costUsd ?? null},
-      ${input.ms === undefined ? null : Math.max(0, Math.round(input.ms))}
-    )
-    returning id`;
+  const row = await tx
+    .insertInto("canvas.events")
+    .values({
+      owner: caller.owner,
+      conversation_id: isUuid(caller.conversationId)
+        ? caller.conversationId
+        : null,
+      question_id: isUuid(caller.questionId) ? caller.questionId : null,
+      view_id: isUuid(input.viewId) ? input.viewId : null,
+      board_id: isUuid(input.boardId) ? input.boardId : null,
+      actor_kind: input.actor ?? caller.actor,
+      action: input.action,
+      summary: input.summary.slice(0, 300),
+      detail: jsonb(redactDetail(input.detail) as Json),
+      model: input.usage?.model ?? null,
+      input_tokens: input.usage ? Math.round(input.usage.inputTokens) : null,
+      output_tokens: input.usage ? Math.round(input.usage.outputTokens) : null,
+      cost_usd: input.usage?.costUsd ?? null,
+      ms: input.ms === undefined ? null : Math.max(0, Math.round(input.ms)),
+    })
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("Trail event was not written");
   return row.id;
 }
@@ -93,7 +98,7 @@ export const trailRepository: TrailRepository = {
    */
   async record(caller, input) {
     try {
-      return await trailIn(db(), caller, input);
+      return await trailIn(database(), caller, input);
     } catch (error) {
       if (process.env.NODE_ENV !== "production") throw error;
       console.error("[canvas] trail failed", input.action, error);
@@ -101,24 +106,24 @@ export const trailRepository: TrailRepository = {
     }
   },
 
-  strict: (caller, input) => trailIn(db(), caller, input),
+  strict: (caller, input) => trailIn(database(), caller, input),
 
   async list(owner, filter) {
-    const sql = db();
     const limit = Math.min(filter.limit ?? LIMITS.trailPageSize, 500);
-    const rows = await sql<Row[]>`
-      select id, conversation_id, question_id, view_id, board_id, actor_kind,
-             action, summary, detail, model, input_tokens, output_tokens,
-             cost_usd, ms, created_at
-      from canvas.events
-      where owner = ${owner}
-        ${isUuid(filter.conversationId) ? sql`and conversation_id = ${filter.conversationId}` : sql``}
-        ${isUuid(filter.questionId) ? sql`and question_id = ${filter.questionId}` : sql``}
-        ${isUuid(filter.viewId) ? sql`and view_id = ${filter.viewId}` : sql``}
-        ${isUuid(filter.boardId) ? sql`and board_id = ${filter.boardId}` : sql``}
-        ${filter.before ? sql`and id < ${filter.before}` : sql``}
-      order by id desc
-      limit ${limit}`;
+    let query = database()
+      .selectFrom("canvas.events")
+      .select(EVENT_COLUMNS)
+      .where("owner", "=", owner);
+    if (isUuid(filter.conversationId))
+      query = query.where("conversation_id", "=", filter.conversationId);
+    if (isUuid(filter.questionId))
+      query = query.where("question_id", "=", filter.questionId);
+    if (isUuid(filter.viewId))
+      query = query.where("view_id", "=", filter.viewId);
+    if (isUuid(filter.boardId))
+      query = query.where("board_id", "=", filter.boardId);
+    if (filter.before) query = query.where("id", "<", filter.before);
+    const rows = await query.orderBy("id", "desc").limit(limit).execute();
     return rows.map(eventOf);
   },
 };

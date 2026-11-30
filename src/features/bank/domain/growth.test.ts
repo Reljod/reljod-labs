@@ -165,6 +165,45 @@ describe("the Growth guard's content checks", () => {
     ).toEqual([]);
   });
 
+  it("passes an ordinary bank change written with the typed client", () => {
+    expect(
+      guard.contentFindings([
+        patched(
+          "src/features/bank/core/write-ops.ts",
+          hunk(
+            "   const goal = await ctx.tx",
+            '     .selectFrom("bank.goals as g")',
+            '     .innerJoin("bank.accounts as a", "a.id", "g.accountId")',
+            '-    .select(["g.id", "g.target"])',
+            '-    .where("g.owner", "=", ctx.owner)',
+            '+    .select(["g.id", "g.target", "a.number"])',
+            '+    .where("g.owner", "=", ctx.owner)',
+            '     .where("g.id", "=", input.goalId)',
+            "     .forUpdate()",
+            "     .executeTakeFirst();",
+            "+  await ctx.tx",
+            '+    .insertInto("bank.goal_events")',
+            "+    .values({ owner: ctx.owner, goalId: goal.id, bankTime: bankNow(ctx.owner) })",
+            "+    .execute();",
+            // biome-ignore lint/suspicious/noTemplateCurlyInString: a line of TypeScript, quoted as a diff.
+            '+  const total = sql<number>`coalesce(sum(${eb.ref("g.target")}), 0)::bigint`;',
+            // biome-ignore lint/suspicious/noTemplateCurlyInString: a line of TypeScript, quoted as a diff.
+            "+  await sql`select bank.lock_accounts(${ctx.owner}, ${ids}::uuid[])`.execute(ctx.tx);",
+          ),
+        ),
+        patched(
+          "src/features/bank/core/goals.ts",
+          hunk(
+            '+import { type Db, jsonb, sql } from "./client";',
+            "+export const goals = (db: Db, owner: Owner) =>",
+            '+  db.selectFrom("bank.goals").selectAll().where("owner", "=", owner);',
+          ),
+          "added",
+        ),
+      ]),
+    ).toEqual([]);
+  });
+
   it.each([
     [
       "supabase/migrations/20261201090000_bank_x.sql",
@@ -245,6 +284,120 @@ describe("the Growth guard's content checks", () => {
     [
       "src/features/bank/core/reads.ts",
       hunk("++  await tx`select * from auth.users`;"),
+    ],
+    // The same things, written with the typed client (core/client.ts).
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '     .selectFrom("bank.goals")',
+        '-    .where("owner", "=", ctx.owner)',
+        '     .where("id", "=", input.goalId)',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '-    .where("g.owner", "=", owner)',
+        '+    .where("g.id", "=", goalId)',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '-    .innerJoin("bank.banks as k", "k.owner", "g.owner")',
+        '+    .innerJoin("bank.banks as k", "k.name", "g.name")',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '-    .whereRef("k.owner", "=", "c.owner")',
+        '+    .whereRef("k.id", "=", "c.id")',
+      ),
+    ],
+    [
+      "src/features/bank/core/write-ops.ts",
+      hunk(
+        "-      .values({ owner, kind: input.kind })",
+        "+      .values({ kind: input.kind })",
+      ),
+    ],
+    [
+      "src/features/bank/core/write-ops.ts",
+      hunk("       .values({", "-        owner,", "         kind: input.kind,"),
+    ],
+    // A removed filter offset by an unrelated `owner` argument elsewhere.
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '-    .where("owner", "=", ctx.owner)',
+        '+    .where("id", "=", input.goalId)',
+        "+  await audit(ctx.tx, owner, input.goalId);",
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '+  const rows = await db.selectFrom("access.owned_tables").execute();',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk('+    .innerJoin("harness.sessions as s", "s.id", "g.sessionId")'),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '+  await tx.updateTable("auth.users").set({ role: "x" }).execute();',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk('+  await tx.deleteFrom("storage.objects").execute();'),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        '+  const rows = await db.withSchema("public").selectFrom("x").execute();',
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk('+    .select(sql.ref("public.users.email").as("email"))'),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk('+import { database } from "@/db";'),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      // Split, so scripts/db/check.mjs does not take the quoted import for this file's own.
+      hunk(`+import { db } ${"from"} "@/server/postgres";`),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(`+import postgres ${"from"} "postgres";`),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: a line of TypeScript, quoted as a diff.
+      hunk("+  await sql`select * from ${sql.raw(input.table)}`.execute(db);"),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: a line of TypeScript, quoted as a diff.
+      hunk("+  await sql`limit ${sql.lit(input.limit)}`.execute(db);"),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk(
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: a line of TypeScript, quoted as a diff.
+        "+  await pool.unsafe(`select * from bank.goals where id = ${id}`);",
+      ),
+    ],
+    [
+      "src/features/bank/core/reads.ts",
+      hunk("+  await db.executeQuery(CompiledQuery.raw(text));"),
     ],
   ])("holds %s", (path, patch) => {
     expect(

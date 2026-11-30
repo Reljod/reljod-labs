@@ -1,10 +1,10 @@
 import { FatalError } from "workflow";
+import { database } from "@/db";
 import type { AuditUsage } from "../domain/audit";
 import type { StepSpec } from "../domain/pipeline";
 import { pipelineOf } from "../domain/pipelines/index";
 import { type Draft, isRunActive, type RunEventInput } from "../domain/run";
 import { audit, auditMany } from "./audit";
-import { sql } from "./db";
 import { addUsage } from "./llm";
 import { closeStream, emit } from "./pipelines/emit";
 import { RUNNERS } from "./pipelines/runners";
@@ -161,7 +161,7 @@ async function failed(
  * a Run marked over spends nothing more.
  */
 async function assertRunActive(ctx: RunContext) {
-  const row = await runRowOf(sql(), ctx.owner, ctx.runId);
+  const row = await runRowOf(database(), ctx.owner, ctx.runId);
   if (!row || !isRunActive(row.status)) {
     throw new FatalError("The Run is no longer active.");
   }

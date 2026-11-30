@@ -3,7 +3,7 @@ import type { Finding } from "../domain/checks";
 import type { BankDate } from "../domain/dates";
 import type { Rulebook } from "../domain/rules";
 import { type Actor, staffIdOf } from "./actor";
-import { type Db, jsonb, type Tx } from "./db";
+import { bankNow, type Db, type Json, jsonb, sql, type Tx } from "./client";
 
 /**
  * What a write handler is given: the transaction it runs in, who is asking,
@@ -60,8 +60,12 @@ export type PostOptions = {
 
 /** The id of one of the bank's own ledger accounts. */
 export async function gl(db: Db, owner: Owner, code: string): Promise<string> {
-  const [row] = await db<{ id: string }[]>`
-    select id from bank.accounts where owner = ${owner} and gl_code = ${code}`;
+  const row = await db
+    .selectFrom("bank.accounts")
+    .select("id")
+    .where("owner", "=", owner)
+    .where("glCode", "=", code)
+    .executeTakeFirst();
   if (!row) throw new Error(`The bank has no ledger account ${code}`);
   return row.id;
 }
@@ -94,22 +98,25 @@ export async function post(
   postings: Posting[],
   options: PostOptions = {},
 ): Promise<number> {
-  const [row] = await db<{ id: number }[]>`
+  // `bank.post_entry(...) returns bigint`: the entry's id.
+  const {
+    rows: [row],
+  } = await sql<{ id: number }>`
     select bank.post_entry(
       ${owner}, ${kind}, ${description},
-      ${jsonb(
-        db,
-        postings.filter((posting) => posting.amount > 0),
-      )},
-      ${jsonb(db, postOpts(actor, options))}
-    ) as id`;
+      ${jsonb(postings.filter((posting) => posting.amount > 0))},
+      ${jsonb(postOpts(actor, options))}
+    ) as id`.execute(db);
   if (!row) throw new Error("The entry was not posted");
   return row.id;
 }
 
 /** Locks these accounts' balance rows (in id order) for the rest of the transaction. */
 export async function lock(db: Db, owner: Owner, accountIds: string[]) {
-  await db`select bank.lock_accounts(${owner}, ${accountIds}::uuid[])`;
+  // `bank.lock_accounts(...) returns void`.
+  await sql`select bank.lock_accounts(${owner}, ${accountIds}::uuid[])`.execute(
+    db,
+  );
 }
 
 export async function placeHold(
@@ -123,11 +130,14 @@ export async function placeHold(
     expiresOn?: BankDate | null;
   },
 ): Promise<string> {
-  const [row] = await db<{ id: string }[]>`
+  // `bank.place_hold(...) returns uuid`: the hold's id.
+  const {
+    rows: [row],
+  } = await sql<{ id: string }>`
     select bank.place_hold(
       ${owner}, ${input.accountId}, ${input.amount}, ${input.kind},
       ${input.ref}, ${input.expiresOn ?? null}
-    ) as id`;
+    ) as id`.execute(db);
   if (!row) throw new Error("The hold was not placed");
   return row.id;
 }
@@ -138,8 +148,11 @@ export async function endHold(
   holdId: string,
   status: "captured" | "released" | "expired",
 ): Promise<boolean> {
-  const [row] = await db<{ ended: boolean }[]>`
-    select bank.end_hold(${owner}, ${holdId}, ${status}) as ended`;
+  // `bank.end_hold(...) returns boolean`.
+  const {
+    rows: [row],
+  } = await sql<{ ended: boolean }>`
+    select bank.end_hold(${owner}, ${holdId}, ${status}) as ended`.execute(db);
   return row?.ended ?? false;
 }
 
@@ -163,10 +176,11 @@ export async function enqueue(
   topic: Topic,
   payload: Record<string, unknown>,
 ): Promise<number> {
-  const [row] = await db<{ id: number }[]>`
-    insert into bank.outbox (owner, topic, payload)
-    values (${owner}, ${topic}, ${jsonb(db, payload)})
-    returning id`;
+  const row = await db
+    .insertInto("bank.outbox")
+    .values({ owner, topic, payload: jsonb(payload as Json) })
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("The outbox message was not written");
   return row.id;
 }
@@ -188,15 +202,19 @@ export async function notify(
   },
 ): Promise<string> {
   const fanout = input.fanout ?? true;
-  const [row] = await db<{ id: string }[]>`
-    insert into bank.notifications (owner, customer_id, kind, title, body, delivered, bank_time)
-    values (
-      ${owner}, ${input.customerId}, ${input.kind}, ${input.title.slice(0, 120)},
-      ${input.body.slice(0, 500)},
-      ${jsonb(db, fanout ? [] : ["inbox", "email", "push"])},
-      bank.now(${owner})
-    )
-    returning id`;
+  const row = await db
+    .insertInto("bank.notifications")
+    .values({
+      owner,
+      customerId: input.customerId,
+      kind: input.kind,
+      title: input.title.slice(0, 120),
+      body: input.body.slice(0, 500),
+      delivered: jsonb<Json>(fanout ? [] : ["inbox", "email", "push"]),
+      bankTime: bankNow(owner),
+    })
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("The notification was not written");
   if (fanout) await enqueue(db, owner, "notify", { notificationId: row.id });
   return row.id;
@@ -220,20 +238,26 @@ export async function raiseAlert(
       ? "high"
       : "medium"
     : "low";
-  const [row] = await db<{ id: string }[]>`
-    insert into bank.alerts (
-      owner, customer_id, account_id, payment_id, severity, holding, findings,
-      summary, status, raised_at, review_by
-    ) values (
-      ${owner}, ${input.customerId}, ${input.accountId}, ${input.paymentId ?? null},
-      ${severity}, ${input.holding}, ${jsonb(db, input.findings)},
-      ${input.findings
+  const row = await db
+    .insertInto("bank.alerts")
+    .values({
+      owner,
+      customerId: input.customerId,
+      accountId: input.accountId,
+      paymentId: input.paymentId ?? null,
+      severity,
+      holding: input.holding,
+      findings: jsonb(input.findings as unknown as Json),
+      summary: input.findings
         .map((finding) => finding.message)
         .join(" ")
-        .slice(0, 400)},
-      ${input.holding ? "open" : "noted"}, bank.now(${owner}), ${input.reviewBy ?? null}
-    )
-    returning id`;
+        .slice(0, 400),
+      status: input.holding ? "open" : "noted",
+      raisedAt: bankNow(owner),
+      reviewBy: input.reviewBy ?? null,
+    })
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("The Alert was not raised");
   return row.id;
 }
@@ -243,8 +267,11 @@ export async function nextSeq(
   owner: Owner,
   name: string,
 ): Promise<number> {
-  const [row] = await db<{ value: number }[]>`
-    select bank.next_seq(${owner}, ${name}) as value`;
+  // `bank.next_seq(...) returns bigint`.
+  const {
+    rows: [row],
+  } = await sql<{ value: number }>`
+    select bank.next_seq(${owner}, ${name}) as value`.execute(db);
   if (!row) throw new Error("No sequence value");
   return row.value;
 }

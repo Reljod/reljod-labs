@@ -79,12 +79,12 @@ function row(overrides: Partial<RunRow> = {}): RunRow {
     verdict: null,
     findings: [],
     metrics: { actions: 3, frames: 4 },
-    cost_usd: 0,
+    cost_usd: "0",
     error: null,
     summary: null,
     workflow_run_id: null,
     screen_secret: "secret",
-    started_at: new Date(),
+    started_at: new Date().toISOString(),
     ended_at: null,
     pending: null,
     ...overrides,
@@ -330,7 +330,8 @@ describe("a call on a client-driven Run", () => {
   });
 
   it("does not count time spent waiting for a person against the Run's time cap", async () => {
-    const started = new Date(Date.now() - 20 * 60_000);
+    const startedAt = new Date(Date.now() - 20 * 60_000);
+    const started = startedAt.toISOString();
     f.runs.owned.mockResolvedValue(row({ started_at: started }));
     f.runs.get.mockResolvedValue(row({ started_at: started }));
 
@@ -347,7 +348,7 @@ describe("a call on a client-driven Run", () => {
       expect.anything(),
       expect.anything(),
       { status: "completed", stoppedBy: "time" },
-      started.getTime(),
+      startedAt.getTime(),
     );
     expect(f.steps.runCall).toHaveBeenCalledTimes(1);
   });

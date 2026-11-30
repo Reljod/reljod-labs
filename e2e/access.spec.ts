@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
-import postgres from "postgres";
+import { connect } from "../src/db/connect";
 
 /*
  * The door, as a visitor sees it: no e2e token (that would pass the gate),
@@ -17,19 +17,15 @@ const visitorHash = createHash("sha256")
 
 test.use({ extraHTTPHeaders: { "x-forwarded-for": ip } });
 
-const sql = process.env.DATABASE_URL
-  ? postgres(process.env.DATABASE_URL, {
-      prepare: false,
-      max_pipeline: 1,
-      max: 1,
-      onnotice: () => {},
-    })
-  : null;
+const db = process.env.DATABASE_URL ? connect(process.env.DATABASE_URL) : null;
 
 test.afterAll(async () => {
-  if (!sql) return;
-  await sql`delete from access.attempts where visitor_hash = ${visitorHash}`;
-  await sql.end();
+  if (!db) return;
+  await db
+    .deleteFrom("access.attempts")
+    .where("visitor_hash", "=", visitorHash)
+    .execute();
+  await db.destroy();
 });
 
 const BAD_CODE = /That code did not open the door/;
@@ -50,11 +46,13 @@ test("the door turns a wrong Guest code away, and counts the try", async ({
   // Still at the door, with no Access.
   await expect(page).toHaveURL(/\/access$/);
 
-  if (!sql)
-    throw new Error("Set DATABASE_URL in .env.local to check the count");
-  const rows = await sql<{ succeeded: boolean }[]>`
-    select succeeded from access.attempts
-    where visitor_hash = ${visitorHash} and kind = 'code'`;
+  if (!db) throw new Error("Set DATABASE_URL in .env.local to check the count");
+  const rows = await db
+    .selectFrom("access.attempts")
+    .select("succeeded")
+    .where("visitor_hash", "=", visitorHash)
+    .where("kind", "=", "code")
+    .execute();
   expect(rows).toEqual([{ succeeded: false }]);
 });
 

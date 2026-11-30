@@ -1,4 +1,5 @@
 import "server-only";
+import { database } from "@/db";
 import {
   applyChecks,
   type FindingDraft,
@@ -32,7 +33,6 @@ import {
   scheduleTotal,
 } from "../../domain/pipelines/schedule";
 import type { Draft } from "../../domain/run";
-import { sql } from "../db";
 import { employerByIdOrCode } from "../records";
 import { writeDraftBody } from "./model";
 import { bytesAsText, sourceBytes, sourcesOf, sourceText } from "./source-file";
@@ -95,7 +95,7 @@ const parseScheduleStep: Executor = async (ctx) => {
       "The Schedule does not say which Employer it is for. Start the Run again with the Employer's code (ER-1001).",
     );
   }
-  const employer = await employerByIdOrCode(sql(), ctx.owner, code);
+  const employer = await employerByIdOrCode(database(), ctx.owner, code);
   if (!employer) throw new StepProblem(`No Employer ${code} is in the plan.`);
   const period =
     (typeof ctx.input.period === "string" && isPeriod(ctx.input.period)
@@ -129,33 +129,35 @@ const parseScheduleStep: Executor = async (ctx) => {
 async function scheduleMembers(ctx: RunContext, lines: ScheduleLineIn[]) {
   const numbers = [...new Set(lines.map((line) => line.memberNo))];
   if (numbers.length === 0) return {};
-  const db = sql();
-  const rows = await db<
-    {
-      member_no: string;
-      full_name: string;
-      employer_id: string | null;
-      status: ScheduleMember["status"];
-      employment_ended_on: string | null;
-      date_of_birth: string | null;
-      caymanian: boolean;
-      residency_status: string | null;
-      started_work_on: string | null;
-    }[]
-  >`
-    select member_no, full_name, employer_id, status,
-           employment_ended_on::text as employment_ended_on,
-           date_of_birth::text as date_of_birth, caymanian, residency_status,
-           started_work_on::text as started_work_on
-    from harness.members
-    where owner = ${ctx.owner} and upper(member_no) in ${db(numbers.map((no) => no.toUpperCase()))}`;
+  // `date` columns read as YYYY-MM-DD, as `::text` did.
+  const rows = await database()
+    .selectFrom("harness.members")
+    .select([
+      "member_no",
+      "full_name",
+      "employer_id",
+      "status",
+      "employment_ended_on",
+      "date_of_birth",
+      "caymanian",
+      "residency_status",
+      "started_work_on",
+    ])
+    .where("owner", "=", ctx.owner)
+    .where(
+      (eb) => eb.fn("upper", ["member_no"]),
+      "in",
+      numbers.map((no) => no.toUpperCase()),
+    )
+    .execute();
   const members: Record<string, ScheduleMember> = {};
   for (const row of rows) {
     members[row.member_no.toUpperCase()] = {
       memberNo: row.member_no,
       fullName: row.full_name,
       employerId: row.employer_id,
-      status: row.status,
+      // Written only by the seed, from MemberStatus.
+      status: row.status as ScheduleMember["status"],
       employmentEndedOn: row.employment_ended_on,
       dateOfBirth: row.date_of_birth,
       caymanian: row.caymanian,
@@ -255,13 +257,14 @@ async function remittancesFor(
   employerId: string,
   period: string,
 ) {
-  const rows = await sql()<
-    { amount_kyd: string; received_on: string; reference: string | null }[]
-  >`
-    select amount_kyd, received_on::text as received_on, reference
-    from harness.remittances
-    where owner = ${ctx.owner} and employer_id = ${employerId} and period = ${periodStart(period)}
-    order by received_on`;
+  const rows = await database()
+    .selectFrom("harness.remittances")
+    .select(["amount_kyd", "received_on", "reference"])
+    .where("owner", "=", ctx.owner)
+    .where("employer_id", "=", employerId)
+    .where("period", "=", periodStart(period))
+    .orderBy("received_on")
+    .execute();
   return rows.map(
     (row): RemittanceIn => ({
       amountKyd: Number(row.amount_kyd),
@@ -389,53 +392,78 @@ const post: Executor = async (ctx, deps) => {
   const recon = outputOf<ReconcileOutput>(deps, "reconcile");
   const status =
     recon.decision === "post" || recon.override ? "reconciled" : "queried";
-  const db = sql();
-  const outcome = await db.begin(async (tx) => {
-    const [existing] = await tx<
-      { id: string; status: string; source_id: string | null }[]
-    >`
-      select id, status, source_id from harness.schedules
-      where owner = ${ctx.owner} and employer_id = ${schedule.employer.id}
-        and period = ${periodStart(schedule.period)}
-      for update`;
-    if (
-      existing?.status === "reconciled" &&
-      existing.source_id !== schedule.sourceId
-    ) {
-      return { scheduleId: existing.id, replaced: false, alreadyPosted: true };
-    }
-    const [row] = existing
-      ? await tx<{ id: string }[]>`
-          update harness.schedules
-          set source_id = ${schedule.sourceId}, status = ${status}, received_on = ${ctx.asOf}
-          where id = ${existing.id} and owner = ${ctx.owner}
-          returning id`
-      : await tx<{ id: string }[]>`
-          insert into harness.schedules (owner, employer_id, period, source_id, received_on, status)
-          values (${ctx.owner}, ${schedule.employer.id}, ${periodStart(schedule.period)},
-                  ${schedule.sourceId}, ${ctx.asOf}, ${status})
-          returning id`;
-    if (!row) throw new StepProblem("The Schedule could not be saved.");
-    await tx`delete from harness.schedule_lines where owner = ${ctx.owner} and schedule_id = ${row.id}`;
-    await tx`
-      insert into harness.schedule_lines ${tx(
-        schedule.lines.map((line) => ({
-          schedule_id: row.id,
-          owner: ctx.owner,
-          member_no: line.memberNo,
-          member_name: line.memberName || line.memberNo,
-          earnings_kyd: line.earningsKyd,
-          employee_kyd: line.employeeKyd,
-          employer_kyd: line.employerKyd,
-          voluntary_kyd: line.voluntaryKyd,
-        })),
-      )}`;
-    return {
-      scheduleId: row.id,
-      replaced: Boolean(existing),
-      alreadyPosted: false,
-    };
-  });
+  const outcome = await database()
+    .transaction()
+    .execute(async (tx) => {
+      const existing = await tx
+        .selectFrom("harness.schedules")
+        .select(["id", "status", "source_id"])
+        .where("owner", "=", ctx.owner)
+        .where("employer_id", "=", schedule.employer.id)
+        .where("period", "=", periodStart(schedule.period))
+        .forUpdate()
+        .executeTakeFirst();
+      if (
+        existing?.status === "reconciled" &&
+        existing.source_id !== schedule.sourceId
+      ) {
+        return {
+          scheduleId: existing.id,
+          replaced: false,
+          alreadyPosted: true,
+        };
+      }
+      const row = existing
+        ? await tx
+            .updateTable("harness.schedules")
+            .set({
+              source_id: schedule.sourceId,
+              status,
+              received_on: ctx.asOf,
+            })
+            .where("id", "=", existing.id)
+            .where("owner", "=", ctx.owner)
+            .returning("id")
+            .executeTakeFirst()
+        : await tx
+            .insertInto("harness.schedules")
+            .values({
+              owner: ctx.owner,
+              employer_id: schedule.employer.id,
+              period: periodStart(schedule.period),
+              source_id: schedule.sourceId,
+              received_on: ctx.asOf,
+              status,
+            })
+            .returning("id")
+            .executeTakeFirst();
+      if (!row) throw new StepProblem("The Schedule could not be saved.");
+      await tx
+        .deleteFrom("harness.schedule_lines")
+        .where("owner", "=", ctx.owner)
+        .where("schedule_id", "=", row.id)
+        .execute();
+      await tx
+        .insertInto("harness.schedule_lines")
+        .values(
+          schedule.lines.map((line) => ({
+            schedule_id: row.id,
+            owner: ctx.owner,
+            member_no: line.memberNo,
+            member_name: line.memberName || line.memberNo,
+            earnings_kyd: line.earningsKyd,
+            employee_kyd: line.employeeKyd,
+            employer_kyd: line.employerKyd,
+            voluntary_kyd: line.voluntaryKyd,
+          })),
+        )
+        .execute();
+      return {
+        scheduleId: row.id,
+        replaced: Boolean(existing),
+        alreadyPosted: false,
+      };
+    });
   if (outcome.alreadyPosted) {
     return {
       output: { posted: false, ...outcome },

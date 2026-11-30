@@ -81,12 +81,9 @@ export interface RunRepository {
   }): Promise<number | null>;
   setFields(
     id: string,
-    fields: Partial<{
-      workflow_run_id: string | null;
-      status: RunStatus;
-      error: string | null;
-      completed_at: Date | null;
-    }>,
+    fields: Partial<
+      Pick<RunRow, "workflow_run_id" | "status" | "error" | "completed_at">
+    >,
   ): Promise<void>;
   /** The unique index that keeps one active Run per Owner refused the write. */
   isActiveRunConflict(error: unknown): boolean;

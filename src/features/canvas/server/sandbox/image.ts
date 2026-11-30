@@ -1,7 +1,7 @@
 import "server-only";
 import { gzipSync } from "node:zlib";
 import { Sandbox } from "@vercel/sandbox";
-import { db as pool } from "@/server/postgres";
+import { database, sql } from "@/db";
 import {
   CATALOG,
   type ColumnType,
@@ -160,19 +160,20 @@ export async function ensureImage(): Promise<string> {
   ready = undefined;
   if (!env.sandboxConfigured())
     throw new SandboxUnavailable("Sandbox unavailable: it is not set up here.");
-  const db = pool();
-  const read = () => db<
-    {
-      snapshot_id: string | null;
-      status: string;
-      stale: boolean;
-      built_at: string | null;
-    }[]
-  >`
-    select snapshot_id, status, built_at,
-           claimed_at < now() - make_interval(mins => ${STALE_CLAIM_MINUTES}) as stale
-    from canvas.sandbox_images where key = ${IMAGE_KEY}`;
-  let [row] = await read();
+  const db = database();
+  const staleClaim = sql<string>`now() - make_interval(mins => ${STALE_CLAIM_MINUTES})`;
+  const read = () =>
+    db
+      .selectFrom("canvas.sandbox_images")
+      .select((eb) => [
+        "snapshot_id",
+        "status",
+        "built_at",
+        eb("claimed_at", "<", staleClaim).as("stale"),
+      ])
+      .where("key", "=", IMAGE_KEY)
+      .executeTakeFirst();
+  let row = await read();
   if (row?.status === "ready" && row.snapshot_id) {
     const builtAt = row.built_at ? new Date(row.built_at) : null;
     if (builtAt && imageIsFresh(builtAt)) {
@@ -184,39 +185,54 @@ export async function ensureImage(): Promise<string> {
       return row.snapshot_id;
     }
     // Its snapshot has expired, or is about to: clear the row and build anew.
-    await db`
-      delete from canvas.sandbox_images
-      where key = ${IMAGE_KEY} and snapshot_id = ${row.snapshot_id}`;
-    [row] = await read();
+    await db
+      .deleteFrom("canvas.sandbox_images")
+      .where("key", "=", IMAGE_KEY)
+      .where("snapshot_id", "=", row.snapshot_id)
+      .execute();
+    row = await read();
   }
-  const [claim] = row
+  const claim = row
     ? row.stale
-      ? await db<{ key: string }[]>`
-          update canvas.sandbox_images set claimed_at = now()
-          where key = ${IMAGE_KEY} and status = 'building'
-            and claimed_at < now() - make_interval(mins => ${STALE_CLAIM_MINUTES})
-          returning key`
-      : []
-    : await db<{ key: string }[]>`
-        insert into canvas.sandbox_images (key, status) values (${IMAGE_KEY}, 'building')
-        on conflict (key) do nothing
-        returning key`;
+      ? await db
+          .updateTable("canvas.sandbox_images")
+          .set({ claimed_at: sql<string>`now()` })
+          .where("key", "=", IMAGE_KEY)
+          .where("status", "=", "building")
+          .where("claimed_at", "<", staleClaim)
+          .returning("key")
+          .executeTakeFirst()
+      : undefined
+    : await db
+        .insertInto("canvas.sandbox_images")
+        .values({ key: IMAGE_KEY, status: "building" })
+        .onConflict((oc) => oc.column("key").doNothing())
+        .returning("key")
+        .executeTakeFirst();
   if (!claim)
     throw new SandboxUnavailable(
       "The Sandbox is loading the Meridia data for the first time. Try again in a minute or two.",
     );
   try {
     const snapshotId = await build();
-    await db`
-      update canvas.sandbox_images
-      set snapshot_id = ${snapshotId}, status = 'ready', built_at = now()
-      where key = ${IMAGE_KEY}`;
+    await db
+      .updateTable("canvas.sandbox_images")
+      .set({
+        snapshot_id: snapshotId,
+        status: "ready",
+        built_at: sql<string>`now()`,
+      })
+      .where("key", "=", IMAGE_KEY)
+      .execute();
     ready = { key: IMAGE_KEY, snapshotId, builtAt: new Date() };
     return snapshotId;
   } catch (error) {
-    await db`delete from canvas.sandbox_images where key = ${IMAGE_KEY} and status = 'building'`.catch(
-      () => {},
-    );
+    await db
+      .deleteFrom("canvas.sandbox_images")
+      .where("key", "=", IMAGE_KEY)
+      .where("status", "=", "building")
+      .execute()
+      .catch(() => {});
     console.error(
       "[canvas] image build failed",
       error instanceof Error ? error.message : error,
@@ -230,7 +246,9 @@ export async function ensureImage(): Promise<string> {
 /** Forget an image that turned out to be gone (its snapshot was deleted), so the next call rebuilds it. */
 export async function forgetImage(snapshotId: string) {
   ready = undefined;
-  await pool()`
-    delete from canvas.sandbox_images
-    where key = ${IMAGE_KEY} and snapshot_id = ${snapshotId}`;
+  await database()
+    .deleteFrom("canvas.sandbox_images")
+    .where("key", "=", IMAGE_KEY)
+    .where("snapshot_id", "=", snapshotId)
+    .execute();
 }

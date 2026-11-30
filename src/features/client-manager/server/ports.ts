@@ -1,3 +1,4 @@
+import type { Database } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import type { Visitor } from "@/platform/request/visitor";
 import type {
@@ -25,7 +26,6 @@ import type { BookClient } from "./book";
 import type { GatheredSource } from "./gather";
 import type { CallContext } from "./llm";
 import type * as Repository from "./repository";
-import type { Db } from "./repository";
 
 /*
  * What the Client Manager services need from the outside world. The
@@ -134,7 +134,7 @@ export interface Caps {
     visitor: Visitor,
     owner: string | null,
     kind: LimitKind,
-    hold: (db: Db) => Promise<T>,
+    hold: (db: Database) => Promise<T>,
   ): Promise<T>;
 }
 

@@ -1,4 +1,5 @@
 import type { ModelMessage } from "ai";
+import type { Row } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import type { RateLimiter } from "@/platform/rate/limiter";
 import type { Visitor } from "@/platform/request/visitor";
@@ -168,17 +169,15 @@ export interface RulebookRepository {
   >;
 }
 
-export type UploadRow = {
-  id: string;
+/** An Upload as stored, its text and jsonb columns in the shapes Loupe writes. */
+export type UploadRow = Omit<
+  Row<"loupe.uploads">,
+  "owner" | "kind" | "format" | "forgery"
+> & {
   owner: Owner;
-  title: string;
   kind: DocumentKind;
   format: DocumentFormat;
-  content_type: string;
-  bytes: number;
-  storage_path: string;
   forgery: Forgery | null;
-  created_at: string;
 };
 
 export type UploadInsert = {

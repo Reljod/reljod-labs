@@ -1,4 +1,6 @@
 import "server-only";
+import type { InferResult } from "kysely";
+import { type Database, database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { NotFoundError } from "@/platform/errors";
 import type { PipelineSpec } from "../domain/pipeline";
@@ -17,9 +19,9 @@ import {
 } from "../domain/skills";
 import { latestOf, nextVersion } from "../domain/skills/versions";
 import { auditIn } from "./audit";
-import { type Db, sql } from "./db";
 import type { SkillRepository } from "./ports";
 import { listRules } from "./rules";
+import { iso } from "./time";
 
 /*
  * A Skill's current state is the latest `harness.skill_versions` row for the
@@ -29,21 +31,26 @@ import { listRules } from "./rules";
  * what a Run enforces. What a save may say is the Skills service's.
  */
 
-type SkillRow = {
-  skill_id: string;
-  version: number;
-  name: string;
-  description: string;
-  body: string;
-  saved_by: string;
-  saved_by_name: string;
-  note: string | null;
-  created_at: Date;
-};
+const COLUMNS = [
+  "sv.skill_id",
+  "sv.version",
+  "sv.name",
+  "sv.description",
+  "sv.body",
+  "sv.saved_by",
+  "st.name as saved_by_name",
+  "sv.note",
+  "sv.created_at",
+] as const;
 
-const COLUMNS = (db: Db) => db`
-  sv.skill_id, sv.version, sv.name, sv.description, sv.body,
-  sv.saved_by, st.name as saved_by_name, sv.note, sv.created_at`;
+/** The Owner's saved Versions with who saved them. */
+const versions = (db: Database) =>
+  db
+    .selectFrom("harness.skill_versions as sv")
+    .innerJoin("harness.staff as st", "st.id", "sv.saved_by")
+    .select(COLUMNS);
+
+type SkillRow = InferResult<ReturnType<typeof versions>>[number];
 
 const latestOfRow = (row: SkillRow) => ({
   name: row.name,
@@ -51,7 +58,7 @@ const latestOfRow = (row: SkillRow) => ({
   body: row.body,
   version: row.version,
   savedBy: { id: row.saved_by, name: row.saved_by_name },
-  createdAt: row.created_at.toISOString(),
+  createdAt: iso(row.created_at),
 });
 
 const versionOfRow = (row: SkillRow): SkillVersion => ({
@@ -62,7 +69,7 @@ const versionOfRow = (row: SkillRow): SkillVersion => ({
   body: row.body,
   savedBy: { id: row.saved_by, name: row.saved_by_name },
   note: row.note,
-  createdAt: row.created_at.toISOString(),
+  createdAt: iso(row.created_at),
 });
 
 function defaultOf(skillId: string): SkillDefault {
@@ -121,14 +128,13 @@ function rulebookView(base: SkillDefault, rules: RuleView[]): SkillView {
  * together, rather than one for the Skills and then one per Rulebook.
  */
 export async function listSkills(owner: Owner): Promise<SkillView[]> {
-  const db = sql();
   const [rows, rules] = await Promise.all([
-    db<SkillRow[]>`
-      select distinct on (sv.skill_id) ${COLUMNS(db)}
-      from harness.skill_versions sv
-      join harness.staff st on st.id = sv.saved_by
-      where sv.owner = ${owner}
-      order by sv.skill_id, sv.version desc`,
+    versions(database())
+      .distinctOn("sv.skill_id")
+      .where("sv.owner", "=", owner)
+      .orderBy("sv.skill_id")
+      .orderBy("sv.version", "desc")
+      .execute(),
     listRules(owner),
   ]);
   const latest = new Map(rows.map((row) => [row.skill_id, row]));
@@ -150,24 +156,21 @@ export async function getSkill(
   if (base.kind === "rulebook") {
     return rulebookView(base, await listRules(owner, base.pipelineId ?? null));
   }
-  const db = sql();
-  const [row] = await db<SkillRow[]>`
-    select ${COLUMNS(db)}
-    from harness.skill_versions sv
-    join harness.staff st on st.id = sv.saved_by
-    where sv.owner = ${owner} and sv.skill_id = ${skillId}
-    order by sv.version desc
-    limit 1`;
+  const row = await versions(database())
+    .where("sv.owner", "=", owner)
+    .where("sv.skill_id", "=", skillId)
+    .orderBy("sv.version", "desc")
+    .limit(1)
+    .executeTakeFirst();
   return skillView(base, row ? latestOfRow(row) : null);
 }
 
-async function versionRows(db: Db, owner: Owner, skillId: string) {
-  return db<SkillRow[]>`
-    select ${COLUMNS(db)}
-    from harness.skill_versions sv
-    join harness.staff st on st.id = sv.saved_by
-    where sv.owner = ${owner} and sv.skill_id = ${skillId}
-    order by sv.version desc`;
+async function versionRows(db: Database, owner: Owner, skillId: string) {
+  return versions(db)
+    .where("sv.owner", "=", owner)
+    .where("sv.skill_id", "=", skillId)
+    .orderBy("sv.version", "desc")
+    .execute();
 }
 
 export const skillRepository: SkillRepository = {
@@ -178,7 +181,7 @@ export const skillRepository: SkillRepository = {
   async history(owner, skillId) {
     const base = defaultOf(skillId);
     if (base.kind === "rulebook") return [];
-    const rows = await versionRows(sql(), owner, base.id);
+    const rows = await versionRows(database(), owner, base.id);
     return rows.map(versionOfRow);
   },
 
@@ -189,34 +192,43 @@ export const skillRepository: SkillRepository = {
    */
   async saveVersion(owner, skillId, staffId, plan) {
     const base = defaultOf(skillId);
-    const saved = await sql().begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended(${`harness:skill:${owner}:${base.id}`}, 0))`;
-      const rows = await versionRows(tx, owner, base.id);
-      const latest = latestOf(rows);
-      const decided = plan({
-        current: latest ?? { ...base, version: 0 },
-        versions: rows,
-      });
-      const version = nextVersion(rows.map((row) => row.version));
-      const [row] = await tx<SkillRow[]>`
-        with inserted as (
-          insert into harness.skill_versions
-            (owner, skill_id, version, name, description, body, saved_by, note)
-          values (
-            ${owner}, ${base.id}, ${version}, ${decided.text.name},
-            ${decided.text.description}, ${decided.text.body}, ${staffId},
-            ${decided.note}
+    const saved = await database()
+      .transaction()
+      .execute(async (tx) => {
+        await sql`select pg_advisory_xact_lock(hashtextextended(${`harness:skill:${owner}:${base.id}`}, 0))`.execute(
+          tx,
+        );
+        const rows = await versionRows(tx, owner, base.id);
+        const latest = latestOf(rows);
+        const decided = plan({
+          current: latest ?? { ...base, version: 0 },
+          versions: rows,
+        });
+        const version = nextVersion(rows.map((row) => row.version));
+        const row = await tx
+          .with("inserted", (db) =>
+            db
+              .insertInto("harness.skill_versions")
+              .values({
+                owner,
+                skill_id: base.id,
+                version,
+                name: decided.text.name,
+                description: decided.text.description,
+                body: decided.text.body,
+                saved_by: staffId,
+                note: decided.note,
+              })
+              .returningAll(),
           )
-          returning *
-        )
-        select sv.skill_id, sv.version, sv.name, sv.description, sv.body,
-               sv.saved_by, st.name as saved_by_name, sv.note, sv.created_at
-        from inserted sv
-        join harness.staff st on st.id = sv.saved_by`;
-      if (!row) throw new Error("The Skill Version was not saved.");
-      await auditIn(tx, decided.event(version));
-      return row;
-    });
+          .selectFrom("inserted as sv")
+          .innerJoin("harness.staff as st", "st.id", "sv.saved_by")
+          .select(COLUMNS)
+          .executeTakeFirst();
+        if (!row) throw new Error("The Skill Version was not saved.");
+        await auditIn(tx, decided.event(version));
+        return row;
+      });
     return skillView(base, latestOfRow(saved));
   },
 };

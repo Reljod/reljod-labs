@@ -1,10 +1,11 @@
 import "server-only";
+import { database } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { InvalidError } from "@/platform/errors";
-import type { SourceView } from "../../domain/knowledge";
+import { isUuid } from "../../domain/ids";
+import type { SourceKind, SourceView } from "../../domain/knowledge";
 import { LIMITS } from "../../domain/limits";
 import { audit } from "../audit";
-import { isUuid, sql } from "../db";
 import type { SourceTextRow, SourceTexts } from "../ports";
 import { extractText, UnreadableError } from "./extract";
 import { download } from "./storage";
@@ -35,9 +36,12 @@ async function textOf(owner: Owner, row: SourceTextRow): Promise<string> {
     throw new UnreadableError("This file is larger than the upload limit.");
   }
   const text = await extractText(row.kind, bytes);
-  await sql()`
-    update harness.sources set extracted_text = ${text}
-    where id = ${row.id} and owner = ${owner}`;
+  await database()
+    .updateTable("harness.sources")
+    .set({ extracted_text: text })
+    .where("id", "=", row.id)
+    .where("owner", "=", owner)
+    .execute();
   return text;
 }
 
@@ -53,18 +57,23 @@ async function readSourceText(
   sourceId: string,
 ): Promise<{ source: SourceView; text: string } | null> {
   if (!isUuid(sourceId)) return null;
-  const [row] = await sql()<SourceTextRow[]>`
-    select id, title, kind, storage_path, extracted_text
-    from harness.sources where id = ${sourceId} and owner = ${owner}
-      and deleted_at is null`;
-  if (!row) return null;
+  const found = await database()
+    .selectFrom("harness.sources")
+    .select(["id", "title", "kind", "storage_path", "extracted_text"])
+    .where("id", "=", sourceId)
+    .where("owner", "=", owner)
+    .where("deleted_at", "is", null)
+    .executeTakeFirst();
+  if (!found) return null;
+  // `kind` is written only from SourceKind.
+  const row: SourceTextRow = { ...found, kind: found.kind as SourceKind };
   const cached = row.extracted_text !== null;
   let text: string;
   try {
     // The view is read beside the text, not after it.
     const [read, source] = await Promise.all([
       textOf(owner, row),
-      loadSource(sql(), owner, sourceId),
+      loadSource(database(), owner, sourceId),
     ]);
     if (!source) return null;
     text = read;

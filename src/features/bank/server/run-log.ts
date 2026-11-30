@@ -1,6 +1,7 @@
 import "server-only";
 import type { Owner } from "@/features/access/domain/owner";
-import { sql } from "./db";
+import { type Json, jsonb, sql } from "../core/client";
+import { bankDb } from "./database";
 
 /**
  * The bank's own record of its Workflow runs (`bank.workflow_runs`), which
@@ -16,11 +17,22 @@ export async function openRun(input: {
   subject: string;
   runId: string;
 }): Promise<string> {
-  const [row] = await sql()<{ id: string }[]>`
-    insert into bank.workflow_runs (owner, outbox_id, kind, subject, run_id)
-    values (${input.owner}, ${input.outboxId}, ${input.kind}, ${input.subject.slice(0, 120)}, ${input.runId})
-    on conflict (outbox_id) do update set run_id = excluded.run_id
-    returning id`;
+  const row = await bankDb()
+    .insertInto("bank.workflow_runs")
+    .values({
+      owner: input.owner,
+      outboxId: input.outboxId,
+      kind: input.kind,
+      subject: input.subject.slice(0, 120),
+      runId: input.runId,
+    })
+    .onConflict((oc) =>
+      oc
+        .column("outboxId")
+        .doUpdateSet((eb) => ({ runId: eb.ref("excluded.runId") })),
+    )
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("The run was not recorded");
   return row.id;
 }
@@ -39,13 +51,18 @@ export async function noteRun(input: {
     at: new Date().toISOString(),
     note: input.note.slice(0, 240),
   };
-  await sql()`
-    update bank.workflow_runs set
-      steps = (case when jsonb_array_length(steps) >= 60 then steps - 0 else steps end) || ${sql().json(line)}::jsonb,
-      status = ${input.status ?? "running"},
-      wake_at = ${input.wakeAt ?? null}
-    where owner = ${input.owner} and id = ${input.id}
-      and status in ('running', 'sleeping', 'waiting')`;
+  await bankDb()
+    .updateTable("bank.workflow_runs")
+    .set((eb) => ({
+      // The trail keeps its newest 60 lines.
+      steps: sql<Json>`(case when jsonb_array_length(${eb.ref("steps")}) >= 60 then ${eb.ref("steps")} - 0 else ${eb.ref("steps")} end) || ${jsonb(line)}`,
+      status: input.status ?? "running",
+      wakeAt: input.wakeAt ?? null,
+    }))
+    .where("owner", "=", input.owner)
+    .where("id", "=", input.id)
+    .where("status", "in", ["running", "sleeping", "waiting"])
+    .execute();
 }
 
 /** Ends a run's record and its outbox message together. */
@@ -56,15 +73,30 @@ export async function closeRun(input: {
   status: "completed" | "failed";
   detail: string;
 }): Promise<void> {
-  await sql().begin(async (tx) => {
-    await tx`
-      update bank.workflow_runs set status = ${input.status}, detail = ${input.detail.slice(0, 300)},
-             wake_at = null, ended_at = now()
-      where owner = ${input.owner} and id = ${input.id}`;
-    await tx`
-      update bank.outbox set status = ${input.status === "completed" ? "done" : "failed"},
-             last_error = ${input.status === "failed" ? input.detail.slice(0, 300) : null},
-             finished_at = now()
-      where owner = ${input.owner} and id = ${input.outboxId}`;
-  });
+  await bankDb()
+    .transaction()
+    .execute(async (tx) => {
+      await tx
+        .updateTable("bank.workflow_runs")
+        .set({
+          status: input.status,
+          detail: input.detail.slice(0, 300),
+          wakeAt: null,
+          endedAt: sql<string>`now()`,
+        })
+        .where("owner", "=", input.owner)
+        .where("id", "=", input.id)
+        .execute();
+      await tx
+        .updateTable("bank.outbox")
+        .set({
+          status: input.status === "completed" ? "done" : "failed",
+          lastError:
+            input.status === "failed" ? input.detail.slice(0, 300) : null,
+          finishedAt: sql<string>`now()`,
+        })
+        .where("owner", "=", input.owner)
+        .where("id", "=", input.outboxId)
+        .execute();
+    });
 }

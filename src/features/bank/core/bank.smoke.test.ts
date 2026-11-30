@@ -15,7 +15,7 @@ import { createMCPClient } from "@ai-sdk/mcp";
 import { expect, it } from "vitest";
 import { MCP_COMMANDS } from "../domain/commands";
 import { signBankToken } from "../domain/mcp-token";
-import { makePool } from "./db";
+import { openBankDatabase } from "./client";
 import { runRead, runWrite } from "./engine";
 
 const base = process.env.BANK_SMOKE_URL ?? "";
@@ -23,7 +23,7 @@ it.skipIf(!base)(
   "the running bank: MCP, outbox, Workflows and the clock",
   async () => {
     const owner = "e2e" as const;
-    const pool = makePool(process.env.DATABASE_URL as string, 2);
+    const db = openBankDatabase(process.env.DATABASE_URL as string, 2);
     const e2e = { "x-e2e-token": process.env.E2E_BYPASS_TOKEN ?? "" };
 
     const read = async (name: string, input: unknown = {}) => {
@@ -43,17 +43,12 @@ it.skipIf(!base)(
     };
 
     await read("get_overview");
-    const staff = await pool<
-      {
-        id: string;
-        key: string;
-        name: string;
-        title: string;
-        role: "teller" | "supervisor" | "compliance";
-        initials: string;
-      }[]
-    >`
-    select id, key, name, title, role, initials from bank.staff where owner = ${owner}`;
+    const staff = await db
+      .selectFrom("bank.staff")
+      .select(["id", "key", "name", "title", "role", "initials"])
+      .where("owner", "=", owner)
+      .$narrowType<{ role: "teller" | "supervisor" | "compliance" }>()
+      .execute();
     const teller = staff.find((member) => member.role === "teller");
     if (!teller) throw new Error("No teller");
     const actor = { owner, staff: teller, via: "app" as const };
@@ -176,7 +171,7 @@ it.skipIf(!base)(
       (item) => item.name === "Northquay Flour Co",
     );
     const sent = await runWrite(
-      pool,
+      db,
       actor,
       "pay_payee",
       { fromAccountId: from.id, payeeId: payee?.id, amount: 120_00 },
@@ -191,7 +186,7 @@ it.skipIf(!base)(
     );
     await read("get_operations"); // kicks the outbox
     await runWrite(
-      pool,
+      db,
       actor,
       "advance_clock",
       { days: 2 },
@@ -199,7 +194,7 @@ it.skipIf(!base)(
     );
     const status = async () =>
       (
-        (await runRead(pool, actor, "list_payments", {})) as {
+        (await runRead(db, actor, "list_payments", {})) as {
           payments: { id: string; status: string }[];
         }
       ).payments.find((item) => item.id === paymentId)?.status;
@@ -242,7 +237,7 @@ it.skipIf(!base)(
     );
 
     await mcp.close();
-    await pool.end();
+    await db.destroy();
   },
   240_000,
 );
@@ -263,20 +258,26 @@ it.skipIf(!base)(
   "the running bank: a Teller turn",
   async () => {
     const owner = "e2e" as const;
-    const pool = makePool(process.env.DATABASE_URL as string, 1);
+    const db = openBankDatabase(process.env.DATABASE_URL as string, 1);
     const headers = {
       "x-e2e-token": process.env.E2E_BYPASS_TOKEN ?? "",
       "content-type": "application/json",
     };
-    const [staff] = await pool<
-      { id: string }[]
-    >`select id from bank.staff where owner = ${owner} and role = 'teller'`;
+    const staff = await db
+      .selectFrom("bank.staff")
+      .select("id")
+      .where("owner", "=", owner)
+      .where("role", "=", "teller")
+      .executeTakeFirst();
     const turn = async (
       text: string,
       extra: Record<string, string>,
     ): Promise<TurnEvent[]> => {
-      const [session] = await pool<{ id: string }[]>`
-      insert into bank.sessions (owner, staff_id) values (${owner}, ${staff?.id ?? ""}) returning id`;
+      const session = await db
+        .insertInto("bank.sessions")
+        .values({ owner, staffId: staff?.id ?? "" })
+        .returning("id")
+        .executeTakeFirst();
       const response = await fetch(
         `${base}/api/bank/sessions/${session?.id}/chat`,
         {
@@ -366,7 +367,7 @@ it.skipIf(!base)(
       ).toBe(true);
       expect(text).toMatch(/MRF/);
     }
-    await pool.end();
+    await db.destroy();
   },
   180_000,
 );

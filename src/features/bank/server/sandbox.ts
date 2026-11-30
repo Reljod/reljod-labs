@@ -9,7 +9,7 @@ import type {
   LoanDetail,
   RulesView,
 } from "../domain/views";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import { env } from "./env";
 
 /*
@@ -105,7 +105,7 @@ export async function customerFiles(
   actor: Actor,
   customerId: string,
 ): Promise<{ path: string; content: string }[]> {
-  const db = sql();
+  const db = bankDb();
   const detail = (await runRead(db, actor, "get_customer", {
     customerId,
   })) as CustomerDetail;

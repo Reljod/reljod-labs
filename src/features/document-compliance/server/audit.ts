@@ -1,6 +1,6 @@
 import "server-only";
+import { database, jsonb, type Row, sql } from "@/db";
 import type { Access } from "@/features/access/server/gate";
-import { db, jsonb } from "@/server/postgres";
 import {
   ACTOR_KINDS,
   type ActorKind,
@@ -24,20 +24,26 @@ export function actorOf(access: Access): AuditActor {
   }
 }
 
-type EventRow = {
-  id: number;
-  run_id: string | null;
-  actor_kind: string;
-  actor_label: string;
-  action: string;
-  summary: string;
-  details: unknown;
-  model: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cost_usd: number | string | null;
-  created_at: string;
-};
+/** The columns the trail shows; never `owner`, which scoped the read. */
+const EVENT_COLUMNS = [
+  "id",
+  "run_id",
+  "actor_kind",
+  "actor_label",
+  "action",
+  "summary",
+  "details",
+  "model",
+  "input_tokens",
+  "output_tokens",
+  "cost_usd",
+  "created_at",
+] as const;
+
+type EventRow = Pick<
+  Row<"document_compliance.audit_events">,
+  (typeof EVENT_COLUMNS)[number]
+>;
 
 function eventView(row: EventRow): AuditEventView | null {
   if (!isAuditAction(row.action)) return null;
@@ -76,8 +82,8 @@ export const AUDIT_PAGE_SIZE = 50;
  */
 export const auditLog: AuditLog = {
   async append(input) {
-    const sql = db();
     try {
+      // `append_audit_event` returns the event's id (bigint); nothing reads it.
       await sql`
         select document_compliance.append_audit_event(
           p_owner => ${input.owner},
@@ -86,12 +92,12 @@ export const auditLog: AuditLog = {
           p_actor_label => ${input.actor.label},
           p_action => ${input.action},
           p_summary => ${input.summary},
-          p_details => ${jsonb(sql, trimDetails(input.details ?? {}))},
+          p_details => ${jsonb(trimDetails(input.details ?? {}))},
           p_model => ${input.usage?.model ?? null}::text,
           p_input_tokens => ${input.usage?.inputTokens ?? null}::integer,
           p_output_tokens => ${input.usage?.outputTokens ?? null}::integer,
           p_cost_usd => ${input.usage?.costUsd ?? null}::numeric
-        )`;
+        )`.execute(database());
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`Could not write the Audit event: ${message}`);
@@ -101,17 +107,21 @@ export const auditLog: AuditLog = {
   /** An Owner's trail, newest first, optionally for one run or one action. */
   async list(owner, filter) {
     const limit = Math.min(Math.max(filter.limit ?? AUDIT_PAGE_SIZE, 1), 500);
-    const sql = db();
-    const rows = await sql<EventRow[]>`
-      select id, run_id, actor_kind, actor_label, action, summary, details,
-        model, input_tokens, output_tokens, cost_usd, created_at
-      from document_compliance.audit_events
-      where owner = ${owner}
-      ${filter.runId ? sql`and run_id = ${filter.runId}` : sql``}
-      ${filter.action ? sql`and action = ${filter.action}` : sql``}
-      ${filter.before ? sql`and id < ${filter.before}` : sql``}
-      order by id desc
-      limit ${limit + 1}`;
+    const rows = await database()
+      .selectFrom("document_compliance.audit_events")
+      .select(EVENT_COLUMNS)
+      .where((eb) => {
+        const { runId, action, before } = filter;
+        return eb.and([
+          eb("owner", "=", owner),
+          ...(runId ? [eb("run_id", "=", runId)] : []),
+          ...(action ? [eb("action", "=", action)] : []),
+          ...(before ? [eb("id", "<", before)] : []),
+        ]);
+      })
+      .orderBy("id", "desc")
+      .limit(limit + 1)
+      .execute();
     const page = rows.slice(0, limit);
     return {
       events: page.flatMap((row) => eventView(row) ?? []),

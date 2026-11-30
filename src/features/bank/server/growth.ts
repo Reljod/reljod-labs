@@ -4,6 +4,7 @@ import { generateText, Output } from "ai";
 import { z } from "zod";
 import type { Owner } from "@/features/access/domain/owner";
 import { auditIn } from "../core/audit";
+import { type Db, type Json, jsonb, sql } from "../core/client";
 import { notify } from "../core/ledger";
 import { loadRulebook } from "../core/rulebook";
 import { checkGrowthRequest } from "../domain/checks";
@@ -26,7 +27,7 @@ import type {
   GrowthStatus,
   GrowthView,
 } from "../domain/views";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import { env } from "./env";
 import { gateway, usageOf } from "./llm";
 
@@ -37,30 +38,38 @@ import { gateway, usageOf } from "./llm";
  * model as data, fenced in the issue, and never decide anything. Code does.
  */
 
-type RequestRow = {
-  id: string;
-  owner: Owner;
-  kind: "feature" | "bug";
-  title: string;
-  want: string;
-  evidence: string;
-  sessionId: string | null;
-  status: GrowthStatus;
-  triage: Partial<GrowthSpec> & { inScope?: boolean; reason?: string };
-  issueNumber: number | null;
-  prNumber: number | null;
-  mergeSha: string | null;
-  toldAt: string | null;
-};
+type RequestRow = NonNullable<Awaited<ReturnType<typeof requestRow>>>;
 
-async function requestRow(
-  owner: Owner,
-  requestId: string,
-): Promise<RequestRow | null> {
-  const [row] = await sql()<RequestRow[]>`
-    select id, owner, kind, title, want, evidence, session_id, status, triage,
-           issue_number, pr_number, merge_sha, told_at
-    from bank.growth_requests where owner = ${owner} and id = ${requestId}`;
+const requests = (db: Db) =>
+  db
+    .selectFrom("bank.growth_requests")
+    .select([
+      "id",
+      "owner",
+      "kind",
+      "title",
+      "want",
+      "evidence",
+      "sessionId",
+      "status",
+      "triage",
+      "issueNumber",
+      "prNumber",
+      "mergeSha",
+      "toldAt",
+    ])
+    .$narrowType<{
+      owner: Owner;
+      kind: GrowthRequestView["kind"];
+      status: GrowthStatus;
+      triage: Partial<GrowthSpec> & { inScope?: boolean; reason?: string };
+    }>();
+
+async function requestRow(owner: Owner, requestId: string) {
+  const row = await requests(bankDb())
+    .where("owner", "=", owner)
+    .where("id", "=", requestId)
+    .executeTakeFirst();
   return row ?? null;
 }
 
@@ -81,27 +90,42 @@ async function setStatus(
   note: string,
   extra: StatusExtra = {},
 ) {
-  const db = sql();
   const pull = "pr_number" in extra;
   const synced = pull || Boolean(extra.synced);
-  await db`
-    update bank.growth_requests set
-      status = ${status},
-      status_note = ${note.slice(0, 300)},
-      updated_at = now(),
-      triage = coalesce(${extra.triage === undefined ? null : db.json(extra.triage as never)}, triage),
-      duplicate_of = coalesce(${extra.duplicate_of ?? null}, duplicate_of),
-      issue_number = coalesce(${extra.issue_number ?? null}, issue_number),
-      issue_url = coalesce(${extra.issue_url ?? null}, issue_url),
-      issue_filed_at = coalesce(
-        issue_filed_at,
-        case when ${extra.issue_number ?? null}::int is not null then now() else null end
-      ),
-      pr_number = case when ${pull} then ${extra.pr_number ?? null} else pr_number end,
-      pr_url = case when ${pull} then ${extra.pr_url ?? null} else pr_url end,
-      merge_sha = case when ${pull} then ${extra.merge_sha ?? null} else merge_sha end,
-      synced_at = case when ${synced} then now() else synced_at end
-    where owner = ${row.owner} and id = ${row.id}`;
+  const now = sql<string>`now()`;
+  // A field left out of `extra` keeps its value; a pull request's three are
+  // set together (to null too); the issue's filing time is set once.
+  await bankDb()
+    .updateTable("bank.growth_requests")
+    .set((eb) => ({
+      status,
+      statusNote: note.slice(0, 300),
+      updatedAt: now,
+      ...(extra.triage === undefined
+        ? {}
+        : { triage: jsonb(extra.triage as Json) }),
+      ...(extra.duplicate_of == null
+        ? {}
+        : { duplicateOf: extra.duplicate_of }),
+      ...(extra.issue_number == null
+        ? {}
+        : {
+            issueNumber: extra.issue_number,
+            issueFiledAt: eb.fn.coalesce("issueFiledAt", now),
+          }),
+      ...(extra.issue_url == null ? {} : { issueUrl: extra.issue_url }),
+      ...(pull
+        ? {
+            prNumber: extra.pr_number ?? null,
+            prUrl: extra.pr_url ?? null,
+            mergeSha: extra.merge_sha ?? null,
+          }
+        : {}),
+      ...(synced ? { syncedAt: now } : {}),
+    }))
+    .where("owner", "=", row.owner)
+    .where("id", "=", row.id)
+    .execute();
 }
 
 // GitHub -----------------------------------------------------------------------
@@ -261,7 +285,7 @@ export async function triageRequest(
   if (row.status !== "requested") {
     return { proceed: row.status === "triaged", note: `Already ${row.status}` };
   }
-  const db = sql();
+  const db = bankDb();
   const book = await loadRulebook(db, owner);
   const [refusal] = checkGrowthRequest(book, row);
   if (refusal) {
@@ -283,14 +307,19 @@ export async function triageRequest(
   // Open requests of every Owner: the capability is the bank's, not one Owner's.
   // The e2e suite's dry-run requests are never filed, so they shadow no one else's.
   const hidden = owner !== "e2e" && dryRun("e2e") ? "e2e" : null;
-  const open = await db<
-    { id: string; title: string; issueNumber: number | null }[]
-  >`
-    select id, coalesce(triage ->> 'title', title) as title, issue_number
-    from bank.growth_requests
-    where id <> ${row.id} and status in ('triaged', 'issue', 'pr', 'merged', 'live')
-      and (${hidden}::text is null or owner <> ${hidden})
-    order by created_at desc limit 200`;
+  let others = db
+    .selectFrom("bank.growth_requests")
+    .select((eb) => [
+      "id",
+      sql<string>`coalesce(${eb.ref("triage")} ->> 'title', ${eb.ref("title")})`.as(
+        "title",
+      ),
+      "issueNumber",
+    ])
+    .where("id", "<>", row.id)
+    .where("status", "in", ["triaged", "issue", "pr", "merged", "live"]);
+  if (hidden) others = others.where("owner", "<>", hidden);
+  const open = await others.orderBy("createdAt", "desc").limit(200).execute();
   const duplicate = findDuplicate(row.title, open);
   if (duplicate) {
     const note = duplicate.issueNumber
@@ -406,34 +435,48 @@ export async function fileIssue(
       waiting: true,
     };
   }
-  const db = sql();
-  const slot = await db.begin(async (tx) => {
-    await tx`select pg_advisory_xact_lock(hashtext('bank:growth:file_issue'))`;
-    const [locked] = await tx<RequestRow[]>`
-      select id, owner, kind, title, want, evidence, session_id, status, triage,
-             issue_number, pr_number, merge_sha, told_at
-      from bank.growth_requests
-      where owner = ${owner} and id = ${row.id}
-      for update`;
-    if (!locked) return { kind: "gone" as const };
-    if (locked.issueNumber)
-      return { kind: "already" as const, issueNumber: locked.issueNumber };
-    if (locked.status !== "triaged")
-      return { kind: "status" as const, status: locked.status };
-    const [today] = await tx<{ count: number }[]>`
-      select count(*)::int as count from bank.growth_requests
-      where id <> ${row.id}
-        and issue_filed_at > now() - interval '1 day'
-        and (issue_number is not null or issue_filed_at > now() - interval '5 minutes')`;
-    if ((today?.count ?? 0) >= LIMITS.growthIssuesPerDay) {
-      return { kind: "capped" as const };
-    }
-    await tx`
-      update bank.growth_requests
-      set issue_filed_at = coalesce(issue_filed_at, now())
-      where owner = ${owner} and id = ${row.id}`;
-    return { kind: "claimed" as const, row: locked };
-  });
+  const slot = await bankDb()
+    .transaction()
+    .execute(async (tx) => {
+      // One filer at a time across every Owner: the daily cap is the bank's.
+      await sql`select pg_advisory_xact_lock(hashtext('bank:growth:file_issue'))`.execute(
+        tx,
+      );
+      const locked = await requests(tx)
+        .where("owner", "=", owner)
+        .where("id", "=", row.id)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!locked) return { kind: "gone" as const };
+      if (locked.issueNumber)
+        return { kind: "already" as const, issueNumber: locked.issueNumber };
+      if (locked.status !== "triaged")
+        return { kind: "status" as const, status: locked.status };
+      const today = await tx
+        .selectFrom("bank.growth_requests")
+        .select(sql<number>`count(*)::int`.as("count"))
+        .where("id", "<>", row.id)
+        .where("issueFiledAt", ">", sql<string>`now() - interval '1 day'`)
+        .where((eb) =>
+          eb.or([
+            eb("issueNumber", "is not", null),
+            eb("issueFiledAt", ">", sql<string>`now() - interval '5 minutes'`),
+          ]),
+        )
+        .executeTakeFirst();
+      if ((today?.count ?? 0) >= LIMITS.growthIssuesPerDay) {
+        return { kind: "capped" as const };
+      }
+      await tx
+        .updateTable("bank.growth_requests")
+        .set((eb) => ({
+          issueFiledAt: eb.fn.coalesce("issueFiledAt", sql<string>`now()`),
+        }))
+        .where("owner", "=", owner)
+        .where("id", "=", row.id)
+        .execute();
+      return { kind: "claimed" as const, row: locked };
+    });
   if (slot.kind === "gone")
     return { filed: false, note: "The request is gone" };
   if (slot.kind === "already")
@@ -496,13 +539,17 @@ export async function fileIssue(
       },
     );
   } catch (error) {
-    await db`
-      update bank.growth_requests set issue_filed_at = null
-      where owner = ${owner} and id = ${row.id} and issue_number is null`;
+    await bankDb()
+      .updateTable("bank.growth_requests")
+      .set({ issueFiledAt: null })
+      .where("owner", "=", owner)
+      .where("id", "=", row.id)
+      .where("issueNumber", "is", null)
+      .execute();
     throw error;
   }
   await auditIn(
-    db,
+    bankDb(),
     { owner, system: "Growth" },
     {
       action: "growth.issue_filed",
@@ -579,7 +626,7 @@ export async function syncRequest(
         : { synced: true },
     );
     await auditIn(
-      sql(),
+      bankDb(),
       { owner, system: "Growth" },
       {
         action: next.status === "live" ? "growth.live" : "growth.advanced",
@@ -589,7 +636,11 @@ export async function syncRequest(
       },
     );
   } else {
-    await sql()`update bank.growth_requests set synced_at = now() where id = ${row.id}`;
+    await bankDb()
+      .updateTable("bank.growth_requests")
+      .set({ syncedAt: sql<string>`now()` })
+      .where("id", "=", row.id)
+      .execute();
   }
   const done = next.status === "live" || next.status === "closed";
   return {
@@ -608,40 +659,72 @@ export async function tellLive(
   owner: Owner,
   requestId: string,
 ): Promise<string> {
-  const db = sql();
-  const told = await db.begin(async (tx) => {
-    const [row] = await tx<
-      {
-        id: string;
-        title: string;
-        sessionId: string | null;
-        prNumber: number | null;
-        prUrl: string | null;
-      }[]
-    >`
-      update bank.growth_requests set told_at = now()
-      where owner = ${owner} and id = ${requestId} and status = 'live' and told_at is null
-      returning id, coalesce(triage ->> 'title', title) as title, session_id, pr_number, pr_url`;
-    if (!row) return null;
-    const words = `Good news: "${row.title}" is live. You asked for it here; the bank built it (pull request #${row.prNumber}) and it has been merged and deployed. Reload the page to use it.`;
-    if (row.sessionId) {
-      await tx`
-        insert into bank.messages (session_id, owner, role, content, parts)
-        select s.id, ${owner}, 'teller', ${words},
-               ${tx.json([{ type: "growth", requestId: row.id, prNumber: row.prNumber, prUrl: row.prUrl }])}
-        from bank.sessions s
-        where s.id = ${row.sessionId} and s.owner = ${owner} and s.deleted_at is null`;
-      await tx`update bank.sessions set updated_at = now() where id = ${row.sessionId} and owner = ${owner} and deleted_at is null`;
-    }
-    await notify(tx as never, owner, {
-      customerId: null,
-      kind: "growth",
-      title: `The bank learned something: ${row.title}`,
-      body: `You asked for it; pull request #${row.prNumber} is merged and live.`,
-      fanout: false,
+  const told = await bankDb()
+    .transaction()
+    .execute(async (tx) => {
+      const row = await tx
+        .updateTable("bank.growth_requests")
+        .set({ toldAt: sql<string>`now()` })
+        .where("owner", "=", owner)
+        .where("id", "=", requestId)
+        .where("status", "=", "live")
+        .where("toldAt", "is", null)
+        .returning((eb) => [
+          "id",
+          sql<string>`coalesce(${eb.ref("triage")} ->> 'title', ${eb.ref("title")})`.as(
+            "title",
+          ),
+          "sessionId",
+          "prNumber",
+          "prUrl",
+        ])
+        .executeTakeFirst();
+      if (!row) return null;
+      const words = `Good news: "${row.title}" is live. You asked for it here; the bank built it (pull request #${row.prNumber}) and it has been merged and deployed. Reload the page to use it.`;
+      if (row.sessionId) {
+        const sessionId = row.sessionId;
+        await tx
+          .insertInto("bank.messages")
+          .columns(["sessionId", "owner", "role", "content", "parts"])
+          .expression((eb) =>
+            eb
+              .selectFrom("bank.sessions as s")
+              .select([
+                "s.id",
+                eb.val(owner).as("owner"),
+                sql<string>`'teller'`.as("role"),
+                eb.val(words).as("content"),
+                jsonb<Json>([
+                  {
+                    type: "growth",
+                    requestId: row.id,
+                    prNumber: row.prNumber,
+                    prUrl: row.prUrl,
+                  },
+                ]).as("parts"),
+              ])
+              .where("s.id", "=", sessionId)
+              .where("s.owner", "=", owner)
+              .where("s.deletedAt", "is", null),
+          )
+          .execute();
+        await tx
+          .updateTable("bank.sessions")
+          .set({ updatedAt: sql<string>`now()` })
+          .where("id", "=", sessionId)
+          .where("owner", "=", owner)
+          .where("deletedAt", "is", null)
+          .execute();
+      }
+      await notify(tx, owner, {
+        customerId: null,
+        kind: "growth",
+        title: `The bank learned something: ${row.title}`,
+        body: `You asked for it; pull request #${row.prNumber} is merged and live.`,
+        fanout: false,
+      });
+      return row.title;
     });
-    return row.title;
-  });
   return told ? `Told the person: "${told}" is live` : "Already told";
 }
 
@@ -658,13 +741,17 @@ const refreshed = new Map<Owner, number>();
  * looks).
  */
 export async function growthView(owner: Owner): Promise<GrowthView> {
-  const db = sql();
+  const db = bankDb();
   const last = refreshed.get(owner) ?? 0;
   if (githubReady() && Date.now() - last > REFRESH_MS) {
     refreshed.set(owner, Date.now());
-    const watching = await db<{ id: string }[]>`
-      select id from bank.growth_requests
-      where owner = ${owner} and status in ('issue', 'pr', 'merged') limit 5`;
+    const watching = await db
+      .selectFrom("bank.growth_requests")
+      .select("id")
+      .where("owner", "=", owner)
+      .where("status", "in", ["issue", "pr", "merged"])
+      .limit(5)
+      .execute();
     for (const item of watching) {
       try {
         const state = await syncRequest(owner, item.id);
@@ -674,20 +761,55 @@ export async function growthView(owner: Owner): Promise<GrowthView> {
       }
     }
   }
-  const requests = await db<GrowthRequestView[]>`
-    select id, kind, coalesce(triage ->> 'title', title) as title, want, status,
-           status_note, issue_number, issue_url, pr_number, pr_url, created_at, updated_at
-    from bank.growth_requests where owner = ${owner}
-    order by created_at desc limit 50`;
+  const mine = await db
+    .selectFrom("bank.growth_requests")
+    .select((eb) => [
+      "id",
+      "kind",
+      sql<string>`coalesce(${eb.ref("triage")} ->> 'title', ${eb.ref("title")})`.as(
+        "title",
+      ),
+      "want",
+      "status",
+      "statusNote",
+      "issueNumber",
+      "issueUrl",
+      "prNumber",
+      "prUrl",
+      "createdAt",
+      "updatedAt",
+    ])
+    .where("owner", "=", owner)
+    .orderBy("createdAt", "desc")
+    .limit(50)
+    .$narrowType<{
+      kind: GrowthRequestView["kind"];
+      status: GrowthRequestView["status"];
+    }>()
+    .execute();
   // What the bank learned belongs to the bank: every Owner sees the titles
   // (they are public on GitHub), never who asked or what they typed.
-  const learned = await db<(Omit<ChangelogEntry, "mine"> & { owner: Owner })[]>`
-    select id, coalesce(triage ->> 'title', title) as title, kind,
-           updated_at as learned_at, issue_number, pr_number, pr_url, owner
-    from bank.growth_requests where status = 'live'
-    order by updated_at limit 100`;
+  const learned = await db
+    .selectFrom("bank.growth_requests")
+    .select((eb) => [
+      "id",
+      sql<string>`coalesce(${eb.ref("triage")} ->> 'title', ${eb.ref("title")})`.as(
+        "title",
+      ),
+      "kind",
+      "updatedAt as learnedAt",
+      "issueNumber",
+      "prNumber",
+      "prUrl",
+      "owner",
+    ])
+    .where("status", "=", "live")
+    .orderBy("updatedAt")
+    .limit(100)
+    .$narrowType<{ kind: ChangelogEntry["kind"] }>()
+    .execute();
   return {
-    requests,
+    requests: mine,
     changelog: [
       ...FOUNDING,
       ...learned.map(({ owner: asker, ...entry }) => ({
@@ -727,9 +849,14 @@ export async function onGithubEvent(payload: unknown): Promise<number> {
     numbers.add(Number(match[1]));
   }
   if (numbers.size === 0) return 0;
-  const rows = await sql()<{ id: string; owner: Owner }[]>`
-    select id, owner from bank.growth_requests
-    where issue_number = any(${[...numbers]}::int[]) and status in ('issue', 'pr', 'merged')`;
+  // Every Owner's requests: a delivery names an issue, not an Owner.
+  const rows = await bankDb()
+    .selectFrom("bank.growth_requests")
+    .select(["id", "owner"])
+    .where("issueNumber", "=", sql<number>`any(${[...numbers]}::int[])`)
+    .where("status", "in", ["issue", "pr", "merged"])
+    .$narrowType<{ owner: Owner }>()
+    .execute();
   for (const row of rows) {
     const state = await syncRequest(row.owner, row.id);
     if (state.live) await tellLive(row.owner, row.id);

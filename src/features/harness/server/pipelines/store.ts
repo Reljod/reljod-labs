@@ -1,6 +1,10 @@
 import "server-only";
+import type { ExpressionBuilder, InferResult } from "kysely";
+import { type Database, type DB, database, jsonb, type Row, sql } from "@/db";
+import type { Json } from "@/db/types.generated";
 import type { Owner } from "@/features/access/domain/owner";
 import type { AuditUsage } from "../../domain/audit";
+import { isUuid } from "../../domain/ids";
 import type { ApprovalRisk } from "../../domain/permissions";
 import type { PipelineId } from "../../domain/pipeline";
 import type { FindingDraft } from "../../domain/pipelines/apply";
@@ -20,8 +24,8 @@ import {
   type StepView,
 } from "../../domain/run";
 import { auditIn } from "../audit";
-import { type Db, isUuid, jsonb, sql } from "../db";
 import type { ApprovalClaim, RunRepository } from "../ports";
+import { iso, isoOrNull } from "../time";
 
 /*
  * The Runs' rows: `harness.runs`, `run_steps`, `findings` and `approvals`.
@@ -29,32 +33,55 @@ import type { ApprovalClaim, RunRepository } from "../ports";
  * another Workspace even when handed a wrong id. Status changes on a Run are
  * guarded on it still being active, so a Step that finishes after a Stop
  * cannot bring the Run back to life.
+ *
+ * The status, kind and jsonb columns are written only here, from the domain
+ * types they are read back as.
  */
 
-type RunRow = {
-  id: string;
-  session_id: string | null;
+/** A Run with who started it. */
+const runs = (db: Database) =>
+  db
+    .selectFrom("harness.runs as r")
+    .innerJoin("harness.staff as s", "s.id", "r.started_by")
+    .select([
+      "r.id",
+      "r.session_id",
+      "r.pipeline_id",
+      "r.workflow_run_id",
+      "r.status",
+      "r.input",
+      "r.result",
+      "r.rule_versions",
+      "r.started_by",
+      "s.name as started_by_name",
+      "r.started_via",
+      "r.error",
+      "r.created_at",
+      "r.updated_at",
+      "r.finished_at",
+    ]);
+
+type RunSelected = InferResult<ReturnType<typeof runs>>[number];
+
+/** A Run's row, its text and jsonb columns read as what this module writes into them. */
+type RunRow = Omit<
+  RunSelected,
+  | "pipeline_id"
+  | "status"
+  | "input"
+  | "result"
+  | "rule_versions"
+  | "started_via"
+> & {
   pipeline_id: PipelineId;
-  workflow_run_id: string | null;
   status: RunStatus;
   input: Record<string, unknown>;
   result: Record<string, unknown> | null;
   rule_versions: Record<string, number>;
-  started_by: string;
-  started_by_name: string;
   started_via: StartedVia;
-  error: string | null;
-  created_at: Date;
-  updated_at: Date;
-  finished_at: Date | null;
 };
 
-const RUN_SELECT = `
-  r.id, r.session_id, r.pipeline_id, r.workflow_run_id, r.status, r.input,
-  r.result, r.rule_versions, r.started_by, s.name as started_by_name,
-  r.started_via, r.error, r.created_at, r.updated_at, r.finished_at`;
-
-const iso = (value: Date | null) => (value ? value.toISOString() : null);
+const runRow = (row: RunSelected): RunRow => row as RunRow;
 
 function summaryOf(row: RunRow): RunSummary {
   return {
@@ -65,54 +92,44 @@ function summaryOf(row: RunRow): RunSummary {
     subject: subjectOf(row.pipeline_id, row.input ?? {}, row.result),
     startedBy: { id: row.started_by, name: row.started_by_name },
     startedVia: row.started_via,
-    createdAt: row.created_at.toISOString(),
-    updatedAt: row.updated_at.toISOString(),
-    finishedAt: iso(row.finished_at),
+    createdAt: iso(row.created_at),
+    updatedAt: iso(row.updated_at),
+    finishedAt: isoOrNull(row.finished_at),
   };
 }
 
 /** The Run's row with who started it, or null when it is not the Owner's. */
 export async function runRowOf(
-  db: Db,
+  db: Database,
   owner: Owner,
   runId: string,
 ): Promise<RunRow | null> {
   if (!isUuid(runId)) return null;
-  const [row] = await db.unsafe<RunRow[]>(
-    `select ${RUN_SELECT}
-     from harness.runs r join harness.staff s on s.id = r.started_by
-     where r.owner = $1 and r.id = $2::uuid`,
-    [owner, runId],
-  );
-  return row ?? null;
+  const row = await runs(db)
+    .where("r.owner", "=", owner)
+    .where("r.id", "=", runId)
+    .executeTakeFirst();
+  return row ? runRow(row) : null;
 }
 
 export type { RunRow };
 
-type StepRow = {
-  step_id: string;
-  status: StepStatus;
-  started_at: Date | null;
-  finished_at: Date | null;
-  output: unknown;
-  error: string | null;
-  model: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cost_usd: string | null;
-};
+const FINDING_COLUMNS = [
+  "id",
+  "rule_id",
+  "rule_version",
+  "step_id",
+  "met",
+  "outcome",
+  "summary",
+  "compared",
+  "created_at",
+] as const;
 
-type FindingRow = {
-  id: string;
-  rule_id: string;
-  rule_version: number;
-  step_id: string;
-  met: boolean;
-  outcome: Outcome;
-  summary: string;
-  compared: Record<string, unknown>;
-  created_at: Date;
-};
+type FindingRow = Pick<
+  Row<"harness.findings">,
+  (typeof FINDING_COLUMNS)[number]
+>;
 
 const findingOf = (row: FindingRow): Finding => ({
   id: row.id,
@@ -120,45 +137,54 @@ const findingOf = (row: FindingRow): Finding => ({
   ruleVersion: row.rule_version,
   stepId: row.step_id,
   met: row.met,
-  outcome: row.outcome,
+  outcome: row.outcome as Outcome,
   summary: row.summary,
-  compared: row.compared ?? {},
-  createdAt: row.created_at.toISOString(),
+  compared: (row.compared ?? {}) as Record<string, unknown>,
+  createdAt: iso(row.created_at),
 });
 
-type ApprovalRow = {
-  id: string;
-  run_id: string;
-  kind: string;
-  risk: ApprovalRisk;
-  title: string;
-  draft: Draft;
-  status: ApprovalStatus;
-  hook_token: string | null;
-  requested_at: Date;
-  decided_by: string | null;
-  decided_by_name: string | null;
-  decided_at: Date | null;
-  note: string | null;
-};
+/** An Approval with who decided it. */
+const approvals = (db: Database) =>
+  db
+    .selectFrom("harness.approvals as a")
+    .leftJoin("harness.staff as s", "s.id", "a.decided_by")
+    .select([
+      "a.id",
+      "a.run_id",
+      "a.kind",
+      "a.risk",
+      "a.title",
+      "a.draft",
+      "a.status",
+      "a.hook_token",
+      "a.requested_at",
+      "a.decided_by",
+      "s.name as decided_by_name",
+      "a.decided_at",
+      "a.note",
+    ]);
+
+type ApprovalRow = InferResult<ReturnType<typeof approvals>>[number];
 
 export const approvalOf = (row: ApprovalRow): ApprovalView => ({
   id: row.id,
   // Every Pipeline has one Approval Step, and it is called `approval`.
   stepId: "approval",
   kind: row.kind,
-  risk: row.risk,
+  risk: row.risk as ApprovalRisk,
   title: row.title,
-  draft: row.draft,
-  status: row.status,
-  requestedAt: row.requested_at.toISOString(),
+  draft: row.draft as Draft,
+  status: row.status as ApprovalStatus,
+  requestedAt: iso(row.requested_at),
   decidedBy:
     row.decided_by && row.decided_by_name
       ? { id: row.decided_by, name: row.decided_by_name }
       : null,
-  decidedAt: iso(row.decided_at),
+  decidedAt: isoOrNull(row.decided_at),
   note: row.note,
 });
+
+type StepRow = Omit<Row<"harness.run_steps">, "owner" | "run_id">;
 
 const usageOfRow = (row: StepRow): AuditUsage | null =>
   row.model
@@ -182,28 +208,41 @@ export async function loadRunView(
   runId: string,
 ): Promise<RunView | null> {
   if (!isUuid(runId)) return null;
-  const db = sql();
+  const db = database();
   // Every read names the Owner, so the four start together: one round, not
   // the Run's row first and its parts after.
-  const [row, steps, findings, approvals] = await Promise.all([
+  const [row, steps, findings, approvalRows] = await Promise.all([
     runRowOf(db, owner, runId),
-    db<StepRow[]>`
-      select step_id, status, started_at, finished_at, output, error, model,
-             input_tokens, output_tokens, cost_usd
-      from harness.run_steps
-      where owner = ${owner} and run_id = ${runId}`,
-    db<FindingRow[]>`
-      select id, rule_id, rule_version, step_id, met, outcome, summary, compared, created_at
-      from harness.findings
-      where owner = ${owner} and run_id = ${runId}
-      order by created_at, rule_id`,
-    db<ApprovalRow[]>`
-      select a.id, a.run_id, a.kind, a.risk, a.title, a.draft, a.status, a.hook_token,
-             a.requested_at, a.decided_by, s.name as decided_by_name, a.decided_at, a.note
-      from harness.approvals a
-      left join harness.staff s on s.id = a.decided_by
-      where a.owner = ${owner} and a.run_id = ${runId}
-      order by a.requested_at`,
+    db
+      .selectFrom("harness.run_steps")
+      .select([
+        "step_id",
+        "status",
+        "started_at",
+        "finished_at",
+        "output",
+        "error",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "cost_usd",
+      ])
+      .where("owner", "=", owner)
+      .where("run_id", "=", runId)
+      .execute(),
+    db
+      .selectFrom("harness.findings")
+      .select(FINDING_COLUMNS)
+      .where("owner", "=", owner)
+      .where("run_id", "=", runId)
+      .orderBy("created_at")
+      .orderBy("rule_id")
+      .execute(),
+    approvals(db)
+      .where("a.owner", "=", owner)
+      .where("a.run_id", "=", runId)
+      .orderBy("a.requested_at")
+      .execute(),
   ]);
   if (!row) return null;
   const spec = pipelineOf(row.pipeline_id);
@@ -215,9 +254,9 @@ export async function loadRunView(
     const step = byId.get(stepId);
     return {
       stepId,
-      status: step?.status ?? "pending",
-      startedAt: iso(step?.started_at ?? null),
-      finishedAt: iso(step?.finished_at ?? null),
+      status: (step?.status ?? "pending") as StepStatus,
+      startedAt: isoOrNull(step?.started_at ?? null),
+      finishedAt: isoOrNull(step?.finished_at ?? null),
       output: step?.output ?? null,
       error: step?.error ?? null,
       usage: step ? usageOfRow(step) : null,
@@ -231,7 +270,7 @@ export async function loadRunView(
     ruleVersions: row.rule_versions ?? {},
     steps: stepViews,
     findings: findings.map(findingOf),
-    approvals: approvals.map(approvalOf),
+    approvals: approvalRows.map(approvalOf),
     drafts: stepViews.flatMap((step) => draftsIn(step.output)),
   };
 }
@@ -246,15 +285,14 @@ export async function listRunSummaries(
     1,
     Math.min(Math.trunc(filter.limit ?? 50) || 50, 200),
   );
-  const rows = await sql().unsafe<RunRow[]>(
-    `select ${RUN_SELECT}
-     from harness.runs r join harness.staff s on s.id = r.started_by
-     where r.owner = $1 and ($2::uuid is null or r.session_id = $2::uuid)
-     order by r.created_at desc
-     limit $3`,
-    [owner, filter.sessionId ?? null, limit],
-  );
-  return rows.map(summaryOf);
+  let query = runs(database()).where("r.owner", "=", owner);
+  if (filter.sessionId)
+    query = query.where("r.session_id", "=", filter.sessionId);
+  const rows = await query
+    .orderBy("r.created_at", "desc")
+    .limit(limit)
+    .execute();
+  return rows.map((row) => summaryOf(runRow(row)));
 }
 
 // Writes ---------------------------------------------------------------------------------
@@ -269,18 +307,27 @@ export async function setRunStatus(
     error?: string | null;
   } = {},
 ): Promise<boolean> {
-  const db = sql();
   const ending = !ACTIVE_RUN_STATUSES.includes(status);
-  const rows = await db`
-    update harness.runs set
-      status = ${status},
-      updated_at = now(),
-      ${extra.result !== undefined ? db`result = ${extra.result === null ? null : jsonb(db, extra.result)},` : db``}
-      ${extra.error !== undefined ? db`error = ${extra.error?.slice(0, 1000) ?? null},` : db``}
-      finished_at = ${ending ? db`now()` : db`finished_at`}
-    where owner = ${owner} and id = ${runId}
-      and status in ${db(ACTIVE_RUN_STATUSES)}
-    returning id`;
+  const rows = await database()
+    .updateTable("harness.runs")
+    .set((eb) => ({
+      status,
+      updated_at: sql<string>`now()`,
+      ...(extra.result !== undefined
+        ? {
+            result: extra.result === null ? null : jsonb(extra.result as Json),
+          }
+        : {}),
+      ...(extra.error !== undefined
+        ? { error: extra.error?.slice(0, 1000) ?? null }
+        : {}),
+      finished_at: ending ? sql<string>`now()` : eb.ref("finished_at"),
+    }))
+    .where("owner", "=", owner)
+    .where("id", "=", runId)
+    .where("status", "in", ACTIVE_RUN_STATUSES)
+    .returning("id")
+    .execute();
   return rows.length > 0;
 }
 
@@ -289,11 +336,24 @@ export async function markStepRunning(
   runId: string,
   stepId: string,
 ) {
-  await sql()`
-    insert into harness.run_steps (run_id, step_id, owner, status, started_at)
-    values (${runId}, ${stepId}, ${owner}, 'running', now())
-    on conflict (run_id, step_id) do update
-      set status = 'running', started_at = now(), finished_at = null, error = null`;
+  await database()
+    .insertInto("harness.run_steps")
+    .values({
+      run_id: runId,
+      step_id: stepId,
+      owner,
+      status: "running",
+      started_at: sql<string>`now()`,
+    })
+    .onConflict((oc) =>
+      oc.columns(["run_id", "step_id"]).doUpdateSet({
+        status: "running",
+        started_at: sql<string>`now()`,
+        finished_at: null,
+        error: null,
+      }),
+    )
+    .execute();
 }
 
 export async function markStepFinished(
@@ -307,31 +367,40 @@ export async function markStepFinished(
     usage?: AuditUsage | null;
   },
 ) {
-  const db = sql();
   const usage = done.usage ?? null;
-  await db`
-    insert into harness.run_steps (
-      run_id, step_id, owner, status, started_at, finished_at, output, error,
-      model, input_tokens, output_tokens, cost_usd
-    ) values (
-      ${runId}, ${stepId}, ${owner}, ${done.status}, now(), now(),
-      ${done.output === undefined ? null : jsonb(db, done.output)},
-      ${done.error?.slice(0, 1000) ?? null},
-      ${usage?.model ?? null},
-      ${usage ? Math.round(usage.inputTokens) : null},
-      ${usage ? Math.round(usage.outputTokens) : null},
-      ${usage?.costUsd ?? null}
+  await database()
+    .insertInto("harness.run_steps")
+    .values({
+      run_id: runId,
+      step_id: stepId,
+      owner,
+      status: done.status,
+      started_at: sql<string>`now()`,
+      finished_at: sql<string>`now()`,
+      output: done.output === undefined ? null : jsonb(done.output as Json),
+      error: done.error?.slice(0, 1000) ?? null,
+      model: usage?.model ?? null,
+      input_tokens: usage ? Math.round(usage.inputTokens) : null,
+      output_tokens: usage ? Math.round(usage.outputTokens) : null,
+      cost_usd: usage?.costUsd ?? null,
+    })
+    .onConflict((oc) =>
+      oc.columns(["run_id", "step_id"]).doUpdateSet((eb) => ({
+        status: eb.ref("excluded.status"),
+        started_at: eb.fn.coalesce(
+          "harness.run_steps.started_at",
+          "excluded.started_at",
+        ),
+        finished_at: eb.ref("excluded.finished_at"),
+        output: eb.ref("excluded.output"),
+        error: eb.ref("excluded.error"),
+        model: eb.ref("excluded.model"),
+        input_tokens: eb.ref("excluded.input_tokens"),
+        output_tokens: eb.ref("excluded.output_tokens"),
+        cost_usd: eb.ref("excluded.cost_usd"),
+      })),
     )
-    on conflict (run_id, step_id) do update set
-      status = excluded.status,
-      started_at = coalesce(harness.run_steps.started_at, excluded.started_at),
-      finished_at = excluded.finished_at,
-      output = excluded.output,
-      error = excluded.error,
-      model = excluded.model,
-      input_tokens = excluded.input_tokens,
-      output_tokens = excluded.output_tokens,
-      cost_usd = excluded.cost_usd`;
+    .execute();
 }
 
 /**
@@ -344,9 +413,9 @@ export async function saveFindings(
   drafts: FindingDraft[],
 ): Promise<Finding[]> {
   if (drafts.length === 0) return [];
-  const db = sql();
-  const rows = await db<FindingRow[]>`
-    insert into harness.findings ${db(
+  const rows = await database()
+    .insertInto("harness.findings")
+    .values(
       drafts.map((finding) => ({
         run_id: runId,
         owner,
@@ -356,17 +425,21 @@ export async function saveFindings(
         met: finding.met,
         outcome: finding.outcome,
         summary: finding.summary.slice(0, 2000),
-        compared: jsonb(db, finding.compared),
+        compared: jsonb(finding.compared as Json),
       })),
-    )}
-    on conflict (run_id, rule_id) do update set
-      rule_version = excluded.rule_version,
-      step_id = excluded.step_id,
-      met = excluded.met,
-      outcome = excluded.outcome,
-      summary = excluded.summary,
-      compared = excluded.compared
-    returning id, rule_id, rule_version, step_id, met, outcome, summary, compared, created_at`;
+    )
+    .onConflict((oc) =>
+      oc.columns(["run_id", "rule_id"]).doUpdateSet((eb) => ({
+        rule_version: eb.ref("excluded.rule_version"),
+        step_id: eb.ref("excluded.step_id"),
+        met: eb.ref("excluded.met"),
+        outcome: eb.ref("excluded.outcome"),
+        summary: eb.ref("excluded.summary"),
+        compared: eb.ref("excluded.compared"),
+      })),
+    )
+    .returning(FINDING_COLUMNS)
+    .execute();
   const order = new Map(
     drafts.map((finding, index) => [finding.ruleId, index]),
   );
@@ -387,15 +460,27 @@ export async function openApproval(
     hookToken: string;
   },
 ): Promise<ApprovalView> {
-  const db = sql();
-  const [existing] = await db<{ id: string }[]>`
-    select id from harness.approvals
-    where owner = ${owner} and run_id = ${runId} and hook_token = ${input.hookToken}`;
+  const db = database();
+  const existing = await db
+    .selectFrom("harness.approvals")
+    .select("id")
+    .where("owner", "=", owner)
+    .where("run_id", "=", runId)
+    .where("hook_token", "=", input.hookToken)
+    .executeTakeFirst();
   if (!existing) {
-    await db`
-      insert into harness.approvals (run_id, owner, kind, risk, title, draft, hook_token)
-      values (${runId}, ${owner}, ${input.kind}, ${input.risk}, ${input.title.slice(0, 300)},
-              ${jsonb(db, input.draft)}, ${input.hookToken})`;
+    await db
+      .insertInto("harness.approvals")
+      .values({
+        run_id: runId,
+        owner,
+        kind: input.kind,
+        risk: input.risk,
+        title: input.title.slice(0, 300),
+        draft: jsonb(input.draft as Json),
+        hook_token: input.hookToken,
+      })
+      .execute();
   }
   const approval = await approvalByToken(owner, runId, input.hookToken);
   if (!approval) throw new Error("The Approval was not saved");
@@ -407,12 +492,11 @@ export async function approvalByToken(
   runId: string,
   hookToken: string,
 ): Promise<ApprovalView | null> {
-  const [row] = await sql()<ApprovalRow[]>`
-    select a.id, a.run_id, a.kind, a.risk, a.title, a.draft, a.status, a.hook_token,
-           a.requested_at, a.decided_by, s.name as decided_by_name, a.decided_at, a.note
-    from harness.approvals a
-    left join harness.staff s on s.id = a.decided_by
-    where a.owner = ${owner} and a.run_id = ${runId} and a.hook_token = ${hookToken}`;
+  const row = await approvals(database())
+    .where("a.owner", "=", owner)
+    .where("a.run_id", "=", runId)
+    .where("a.hook_token", "=", hookToken)
+    .executeTakeFirst();
   return row ? approvalOf(row) : null;
 }
 
@@ -421,18 +505,30 @@ export async function expireApproval(
   owner: Owner,
   approvalId: string,
 ): Promise<boolean> {
-  const rows = await sql()`
-    update harness.approvals set status = 'expired'
-    where owner = ${owner} and id = ${approvalId} and status = 'pending'
-    returning id`;
+  const rows = await database()
+    .updateTable("harness.approvals")
+    .set({ status: "expired" })
+    .where("owner", "=", owner)
+    .where("id", "=", approvalId)
+    .where("status", "=", "pending")
+    .returning("id")
+    .execute();
   return rows.length > 0;
 }
 
 /** Expires every pending Approval of a Run: a stopped Run can no longer be approved. */
-export async function expireRunApprovals(db: Db, owner: Owner, runId: string) {
-  await db`
-    update harness.approvals set status = 'expired'
-    where owner = ${owner} and run_id = ${runId} and status = 'pending'`;
+export async function expireRunApprovals(
+  db: Database,
+  owner: Owner,
+  runId: string,
+) {
+  await db
+    .updateTable("harness.approvals")
+    .set({ status: "expired" })
+    .where("owner", "=", owner)
+    .where("run_id", "=", runId)
+    .where("status", "=", "pending")
+    .execute();
 }
 
 export type { ApprovalRow };
@@ -444,16 +540,31 @@ const STALE_RUNNING = "1 hour";
 /** A Run waiting this long has outlived its Approval's wait (24 hours). */
 const STALE_WAITING = "25 hours";
 
+const quietFor = (interval: string) =>
+  sql<string>`now() - ${interval}::interval`;
+
 /**
  * A Run that still holds one of the Workspace's places: active and not
  * stale. One predicate for the check before the hourly unit is taken and the
  * count under the lock, so a Workspace refused under the lock was refused
  * before spending a unit too.
  */
-const holdsPlace = (db: Db) => db`
-  status in ${db(ACTIVE_RUN_STATUSES)}
-  and not (status in ('queued', 'running') and updated_at < now() - ${STALE_RUNNING}::interval)
-  and not (status = 'waiting_approval' and updated_at < now() - ${STALE_WAITING}::interval)`;
+const holdsPlace = (eb: ExpressionBuilder<DB, "harness.runs">) =>
+  eb.and([
+    eb("status", "in", ACTIVE_RUN_STATUSES),
+    eb.not(
+      eb.and([
+        eb("status", "in", ["queued", "running"]),
+        eb("updated_at", "<", quietFor(STALE_RUNNING)),
+      ]),
+    ),
+    eb.not(
+      eb.and([
+        eb("status", "=", "waiting_approval"),
+        eb("updated_at", "<", quietFor(STALE_WAITING)),
+      ]),
+    ),
+  ]);
 
 /**
  * The escape hatch for Runs whose workflow died: a Run that went quiet past
@@ -461,117 +572,182 @@ const holdsPlace = (db: Db) => db`
  * was waiting for an Approval has that Approval expired too, so nobody can
  * decide a Draft whose Run is over.
  */
-async function sweepStaleRuns(tx: Db, owner: Owner): Promise<void> {
-  await tx`
-    update harness.runs
-    set status = 'failed', error = 'The Run lost its workflow.', finished_at = now(), updated_at = now()
-    where owner = ${owner} and status in ('queued', 'running')
-      and updated_at < now() - ${STALE_RUNNING}::interval`;
-  await tx`
-    with waited as (
-      update harness.runs
-      set status = 'stopped', error = 'The Approval was not decided in time.', finished_at = now(), updated_at = now()
-      where owner = ${owner} and status = 'waiting_approval'
-        and updated_at < now() - ${STALE_WAITING}::interval
-      returning id
+async function sweepStaleRuns(tx: Database, owner: Owner): Promise<void> {
+  await tx
+    .updateTable("harness.runs")
+    .set({
+      status: "failed",
+      error: "The Run lost its workflow.",
+      finished_at: sql<string>`now()`,
+      updated_at: sql<string>`now()`,
+    })
+    .where("owner", "=", owner)
+    .where("status", "in", ["queued", "running"])
+    .where("updated_at", "<", quietFor(STALE_RUNNING))
+    .execute();
+  await tx
+    .with("waited", (db) =>
+      db
+        .updateTable("harness.runs")
+        .set({
+          status: "stopped",
+          error: "The Approval was not decided in time.",
+          finished_at: sql<string>`now()`,
+          updated_at: sql<string>`now()`,
+        })
+        .where("owner", "=", owner)
+        .where("status", "=", "waiting_approval")
+        .where("updated_at", "<", quietFor(STALE_WAITING))
+        .returning("id"),
     )
-    update harness.approvals set status = 'expired'
-    where owner = ${owner} and status = 'pending'
-      and run_id in (select id from waited)`;
+    .updateTable("harness.approvals")
+    .set({ status: "expired" })
+    .where("owner", "=", owner)
+    .where("status", "=", "pending")
+    .where((eb) =>
+      eb("run_id", "in", eb.selectFrom("waited").select("waited.id")),
+    )
+    .execute();
 }
 
-type ClaimRow = {
-  id: string;
-  run_id: string;
-  risk: ApprovalRisk;
-  status: string;
-  hook_token: string | null;
-  title: string;
-  kind: string;
-  started_by: string;
-  session_id: string | null;
-  run_status: RunStatus;
-  workflow_run_id: string | null;
-};
+/** An Approval with its Run's facts, for a decision. */
+const claims = (db: Database) =>
+  db
+    .selectFrom("harness.approvals as a")
+    .innerJoin("harness.runs as r", (join) =>
+      join.onRef("r.id", "=", "a.run_id").onRef("r.owner", "=", "a.owner"),
+    )
+    .select([
+      "a.id",
+      "a.run_id",
+      "a.risk",
+      "a.status",
+      "a.hook_token",
+      "a.title",
+      "a.kind",
+      "r.started_by",
+      "r.session_id",
+      "r.status as run_status",
+      "r.workflow_run_id",
+    ]);
 
-const claimOf = (row: ClaimRow): ApprovalClaim => ({
+const claimOf = (
+  row: InferResult<ReturnType<typeof claims>>[number],
+): ApprovalClaim => ({
   id: row.id,
   runId: row.run_id,
-  risk: row.risk,
+  risk: row.risk as ApprovalRisk,
   status: row.status,
   hookToken: row.hook_token,
   title: row.title,
   kind: row.kind,
   startedBy: row.started_by,
   sessionId: row.session_id,
-  runStatus: row.run_status,
+  runStatus: row.run_status as RunStatus,
   workflowRunId: row.workflow_run_id,
 });
 
 export const runRepository: RunRepository = {
   async busy(owner) {
-    const db = sql();
-    const [row] = await db<{ busy: number }[]>`
-      select count(*)::int as busy from harness.runs
-      where owner = ${owner} and ${holdsPlace(db)}`;
+    const row = await database()
+      .selectFrom("harness.runs")
+      .select(sql<number>`count(*)::int`.as("busy"))
+      .where("owner", "=", owner)
+      .where(holdsPlace)
+      .executeTakeFirst();
     return row?.busy ?? 0;
   },
 
   async insert(input) {
     const { owner } = input;
-    return sql().begin(async (tx) => {
-      // One Run starts at a time per Workspace, so two cannot both take the last place.
-      await tx`select pg_advisory_xact_lock(hashtext(${`harness-runs:${owner}`}))`;
-      await sweepStaleRuns(tx, owner);
-      const [{ active } = { active: 0 }] = await tx<{ active: number }[]>`
-        select count(*)::int as active from harness.runs
-        where owner = ${owner} and ${holdsPlace(tx)}`;
-      if (active >= input.max) return { busy: active };
-      const [row] = await tx<{ id: string }[]>`
-        insert into harness.runs (owner, session_id, pipeline_id, status, input, rule_versions, started_by, started_via)
-        values (${owner}, ${input.sessionId}, ${input.pipelineId}, 'queued', ${jsonb(tx, input.input)},
-                ${jsonb(tx, input.ruleVersions)}, ${input.startedBy}, ${input.via})
-        returning id`;
-      if (!row) throw new Error("The Run was not saved");
-      await tx`
-        insert into harness.run_steps ${tx(
-          input.stepIds.map((stepId) => ({
-            run_id: row.id,
-            step_id: stepId,
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        // One Run starts at a time per Workspace, so two cannot both take the last place.
+        await sql`select pg_advisory_xact_lock(hashtext(${`harness-runs:${owner}`}))`.execute(
+          tx,
+        );
+        await sweepStaleRuns(tx, owner);
+        const counted = await tx
+          .selectFrom("harness.runs")
+          .select(sql<number>`count(*)::int`.as("active"))
+          .where("owner", "=", owner)
+          .where(holdsPlace)
+          .executeTakeFirst();
+        const active = counted?.active ?? 0;
+        if (active >= input.max) return { busy: active };
+        const row = await tx
+          .insertInto("harness.runs")
+          .values({
             owner,
-            status: "pending",
-          })),
-        )}`;
-      // In the same transaction: no Run starts (and spends) without its event.
-      await auditIn(tx, input.event(row.id));
-      return { runId: row.id };
-    });
+            session_id: input.sessionId,
+            pipeline_id: input.pipelineId,
+            status: "queued",
+            input: jsonb(input.input as Json),
+            rule_versions: jsonb(input.ruleVersions),
+            started_by: input.startedBy,
+            started_via: input.via,
+          })
+          .returning("id")
+          .executeTakeFirst();
+        if (!row) throw new Error("The Run was not saved");
+        await tx
+          .insertInto("harness.run_steps")
+          .values(
+            input.stepIds.map((stepId) => ({
+              run_id: row.id,
+              step_id: stepId,
+              owner,
+              status: "pending",
+            })),
+          )
+          .execute();
+        // In the same transaction: no Run starts (and spends) without its event.
+        await auditIn(tx, input.event(row.id));
+        return { runId: row.id };
+      });
   },
 
   async setWorkflow(owner, runId, workflowRunId) {
-    await sql()`
-      update harness.runs set workflow_run_id = ${workflowRunId}
-      where owner = ${owner} and id = ${runId}`;
+    await database()
+      .updateTable("harness.runs")
+      .set({ workflow_run_id: workflowRunId })
+      .where("owner", "=", owner)
+      .where("id", "=", runId)
+      .execute();
   },
 
   setStatus: (owner, runId, status, extra) =>
     setRunStatus(owner, runId, status, extra),
-  row: (owner, runId) => runRowOf(sql(), owner, runId),
+  row: (owner, runId) => runRowOf(database(), owner, runId),
   view: loadRunView,
   list: listRunSummaries,
 
   async markStopped(owner, runId, error) {
-    await sql().begin(async (tx) => {
-      await tx`
-        update harness.runs
-        set status = 'stopped', finished_at = now(), updated_at = now(),
-            error = coalesce(error, ${error})
-        where owner = ${owner} and id = ${runId} and status in ${tx(ACTIVE_RUN_STATUSES)}`;
-      await tx`
-        update harness.run_steps set status = 'skipped', finished_at = now()
-        where owner = ${owner} and run_id = ${runId} and status = 'running'`;
-      await expireRunApprovals(tx, owner, runId);
-    });
+    await database()
+      .transaction()
+      .execute(async (tx) => {
+        await tx
+          .updateTable("harness.runs")
+          .set((eb) => ({
+            status: "stopped",
+            finished_at: sql<string>`now()`,
+            updated_at: sql<string>`now()`,
+            error: eb.fn.coalesce("error", eb.val(error)),
+          }))
+          .where("owner", "=", owner)
+          .where("id", "=", runId)
+          .where("status", "in", ACTIVE_RUN_STATUSES)
+          .execute();
+        await tx
+          .updateTable("harness.run_steps")
+          .set({ status: "skipped", finished_at: sql<string>`now()` })
+          .where("owner", "=", owner)
+          .where("run_id", "=", runId)
+          .where("status", "=", "running")
+          .execute();
+        await expireRunApprovals(tx, owner, runId);
+      });
   },
 
   async decide(owner, approvalId, decide) {
@@ -579,27 +755,34 @@ export const runRepository: RunRepository = {
       decide(null);
       throw new Error("A missing Approval was not refused.");
     }
-    return sql().begin(async (tx) => {
-      const [row] = await tx<ClaimRow[]>`
-        select a.id, a.run_id, a.risk, a.status, a.hook_token, a.title, a.kind,
-               r.started_by, r.session_id, r.status as run_status, r.workflow_run_id
-        from harness.approvals a
-        join harness.runs r on r.id = a.run_id and r.owner = a.owner
-        where a.owner = ${owner} and a.id = ${approvalId}
-        for update of a`;
-      const claim = row ? claimOf(row) : null;
-      const decision = decide(claim);
-      if (!claim) throw new Error("A missing Approval was not refused.");
-      // Claimed in the update too, so a double click decides once.
-      const updated = await tx`
-        update harness.approvals
-        set status = ${decision.status}, decided_by = ${decision.decidedBy},
-            decided_at = now(), note = ${decision.note}
-        where owner = ${owner} and id = ${claim.id} and status = 'pending'
-        returning id`;
-      if (updated.length === 0) return { claim, applied: false };
-      await auditIn(tx, decision.event);
-      return { claim, applied: true };
-    });
+    return database()
+      .transaction()
+      .execute(async (tx) => {
+        const row = await claims(tx)
+          .where("a.owner", "=", owner)
+          .where("a.id", "=", approvalId)
+          .forUpdate("a")
+          .executeTakeFirst();
+        const claim = row ? claimOf(row) : null;
+        const decision = decide(claim);
+        if (!claim) throw new Error("A missing Approval was not refused.");
+        // Claimed in the update too, so a double click decides once.
+        const updated = await tx
+          .updateTable("harness.approvals")
+          .set({
+            status: decision.status,
+            decided_by: decision.decidedBy,
+            decided_at: sql<string>`now()`,
+            note: decision.note,
+          })
+          .where("owner", "=", owner)
+          .where("id", "=", claim.id)
+          .where("status", "=", "pending")
+          .returning("id")
+          .execute();
+        if (updated.length === 0) return { claim, applied: false };
+        await auditIn(tx, decision.event);
+        return { claim, applied: true };
+      });
   },
 };

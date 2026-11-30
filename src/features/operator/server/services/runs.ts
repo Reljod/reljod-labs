@@ -239,7 +239,8 @@ export function createRunsService(ports: RunsPorts): RunsService {
   /** Closes a Run whose workflow or driver is long gone, so it stops counting as active. */
   async function closeIfStale(run: RunRow): Promise<RunRow> {
     if (isOver(run.status)) return run;
-    if (ports.now() - run.started_at.getTime() < STALE_RUN_MS) return run;
+    if (ports.now() - new Date(run.started_at).getTime() < STALE_RUN_MS)
+      return run;
     const error = "The Run ran out of time and was closed.";
     if (!(await runs.endIfGoing(run.id, { status: "failed", error })))
       return (await runs.get(run.id)) ?? run;
@@ -252,7 +253,7 @@ export function createRunsService(ports: RunsPorts): RunsService {
       ...run,
       status: "failed",
       error,
-      ended_at: new Date(ports.now()),
+      ended_at: new Date(ports.now()).toISOString(),
       pending: null,
     };
   }
@@ -401,7 +402,7 @@ export function createRunsService(ports: RunsPorts): RunsService {
       approvals.pausedMs(run.id),
     ]);
     let counters: Counters = countersOf(run);
-    const startedAt = run.started_at.getTime();
+    const startedAt = new Date(run.started_at).getTime();
     try {
       if (
         ports.now() - startedAt - pausedMs >

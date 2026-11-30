@@ -1,4 +1,6 @@
 import "server-only";
+import { database, jsonb } from "@/db";
+import type { Json } from "@/db/types.generated";
 import { LIMITS } from "../../domain/limits";
 import { applyChecks, type FindingDraft } from "../../domain/pipelines/apply";
 import { MEMBER_REQUEST_CHECKS } from "../../domain/pipelines/checks/member-request";
@@ -38,7 +40,6 @@ import {
   type MemberRequestStatus,
 } from "../../domain/records";
 import type { Draft } from "../../domain/run";
-import { jsonb, sql } from "../db";
 import { findMembers, memberByIdOrNo } from "../records";
 import type { StepScope } from "./code";
 import type { Classification } from "./model";
@@ -267,7 +268,7 @@ const NAME_LINE =
 
 const findMember: Executor = async (ctx, deps) => {
   const { sources } = outputOf<IntakeOutput>(deps, "intake");
-  const db = sql();
+  const db = database();
   const given =
     typeof ctx.input.memberNo === "string" ? ctx.input.memberNo : null;
   if (given) {
@@ -454,7 +455,7 @@ const record: Executor = async (ctx, deps) => {
       summary: "Nothing recorded: no Member record or kind.",
     };
   }
-  const db = sql();
+  const db = database();
   const status = STATUS_AFTER[decided.decision];
   const details = {
     decision: decided.decision,
@@ -467,21 +468,56 @@ const record: Executor = async (ctx, deps) => {
   };
   const receivedOn = outputOf<IntakeOutput>(deps, "intake").receivedOn;
   // One request per Run: a retried Step updates the row it wrote.
-  const [existing] = await db<{ id: string }[]>`
-    select id from harness.member_requests where owner = ${ctx.owner} and run_id = ${ctx.runId}`;
-  const [row] = existing
-    ? await db<{ id: string }[]>`
-        update harness.member_requests
-        set status = ${status}, amount_kyd = ${decided.amountKyd}, details = ${jsonb(db, details)}
-        where owner = ${ctx.owner} and id = ${existing.id}
-        returning id`
-    : await db<{ id: string }[]>`
-        insert into harness.member_requests (owner, member_id, kind, received_on, status, amount_kyd, details, run_id)
-        select ${ctx.owner}, m.id, ${decided.kind}, ${receivedOn}, ${status}, ${decided.amountKyd},
-               ${jsonb(db, details)}, ${ctx.runId}
-        from harness.members m
-        where m.owner = ${ctx.owner} and m.id = ${decided.memberId}
-        returning id`;
+  const existing = await db
+    .selectFrom("harness.member_requests")
+    .select("id")
+    .where("owner", "=", ctx.owner)
+    .where("run_id", "=", ctx.runId)
+    .executeTakeFirst();
+  const { kind, memberId } = decided;
+  const row = existing
+    ? await db
+        .updateTable("harness.member_requests")
+        .set({
+          status,
+          amount_kyd: decided.amountKyd,
+          details: jsonb(details as Json),
+        })
+        .where("owner", "=", ctx.owner)
+        .where("id", "=", existing.id)
+        .returning("id")
+        .executeTakeFirst()
+    : // Only a Member still in the Workspace gets the request.
+      await db
+        .insertInto("harness.member_requests")
+        .columns([
+          "owner",
+          "member_id",
+          "kind",
+          "received_on",
+          "status",
+          "amount_kyd",
+          "details",
+          "run_id",
+        ])
+        .expression((eb) =>
+          eb
+            .selectFrom("harness.members as m")
+            .select([
+              eb.val(ctx.owner).as("owner"),
+              "m.id",
+              eb.val(kind).as("kind"),
+              eb.val(receivedOn).as("received_on"),
+              eb.val(status).as("status"),
+              eb.val(decided.amountKyd).as("amount_kyd"),
+              jsonb(details as Json).as("details"),
+              eb.val(ctx.runId).as("run_id"),
+            ])
+            .where("m.owner", "=", ctx.owner)
+            .where("m.id", "=", memberId),
+        )
+        .returning("id")
+        .executeTakeFirst();
   if (!row)
     throw new StepProblem("The Member record is no longer in this Workspace.");
   return {

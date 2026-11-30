@@ -15,7 +15,7 @@ vi.mock("workflow", () => {
   class FatalError extends Error {}
   return { FatalError, createHook: () => ({}), sleep: async () => {} };
 });
-vi.mock("./db", () => ({ sql: () => ({}) }));
+vi.mock("@/db", () => ({ database: () => ({}), sql: () => ({}) }));
 vi.mock("./audit", () => ({ audit: async () => 1, auditMany: async () => [] }));
 vi.mock("./llm", () => ({ addUsage: () => null }));
 vi.mock("./pipelines/emit", () => ({

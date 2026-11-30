@@ -20,6 +20,7 @@ import type {
   Later,
   Painter,
 } from "../ports";
+import { iso } from "../time";
 import { canChange, canView } from "./scope";
 
 export type ClientPorts = {
@@ -133,7 +134,7 @@ export function createClientService(ports: ClientPorts): ClientService {
         nodes: row.node_count,
         edges: row.edge_count,
         branches: row.branch_counts ?? {},
-        createdAt: row.created_at.toISOString(),
+        createdAt: iso(row.created_at),
       }));
     },
 
@@ -255,7 +256,7 @@ export function createClientService(ports: ClientPorts): ClientService {
         mediaType: source.media_type,
         chars: source.text?.length ?? 0,
         buildId: source.build_id,
-        createdAt: source.created_at.toISOString(),
+        createdAt: iso(source.created_at),
         facts: facts.length,
         text: source.text,
         // A Sample's file link is shared and kept; an Owner's is signed per request.

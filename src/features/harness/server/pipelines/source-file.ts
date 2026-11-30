@@ -1,8 +1,8 @@
 import "server-only";
+import { database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { readDocx, readXlsx } from "@/features/client-manager/domain/office";
 import { InvalidError } from "@/platform/errors";
-import { sql } from "../db";
 import { download } from "../knowledge/storage";
 import { sourceTexts } from "../knowledge/text";
 
@@ -28,21 +28,22 @@ export async function sourcesOf(
   ids: string[],
 ): Promise<SourceMeta[]> {
   if (ids.length === 0) return [];
-  const db = sql();
-  const rows = await db<
-    {
-      id: string;
-      title: string;
-      kind: string;
-      storage_path: string | null;
-      status: string;
-      added_on: string;
-    }[]
-  >`
-    select id, title, kind, storage_path, status,
-           (created_at at time zone 'UTC')::date::text as added_on
-    from harness.sources
-    where owner = ${owner} and deleted_at is null and id in ${db(ids)}`;
+  const rows = await database()
+    .selectFrom("harness.sources")
+    .select((eb) => [
+      "id",
+      "title",
+      "kind",
+      "storage_path",
+      "status",
+      sql<string>`(${eb.ref("created_at")} at time zone 'UTC')::date::text`.as(
+        "added_on",
+      ),
+    ])
+    .where("owner", "=", owner)
+    .where("deleted_at", "is", null)
+    .where("id", "in", ids)
+    .execute();
   const byId = new Map(rows.map((row) => [row.id, row]));
   return ids.flatMap((id) => {
     const row = byId.get(id);

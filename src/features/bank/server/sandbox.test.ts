@@ -29,7 +29,7 @@ vi.mock("@vercel/sandbox", () => ({
     get: (options: Record<string, unknown>) => get(options),
   },
 }));
-vi.mock("./db", () => ({ sql: vi.fn() }));
+vi.mock("./database", () => ({ bankDb: vi.fn() }));
 vi.mock("./env", () => ({ env: { sandboxConfigured: () => true } }));
 vi.mock("../core/engine", () => ({ runRead: vi.fn() }));
 

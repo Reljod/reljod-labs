@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 const model = vi.hoisted(() => ({ calls: 0 }));
 
 vi.mock("server-only", () => ({}));
-vi.mock("../db", () => ({ sql: () => ({}), jsonb: () => ({}) }));
+vi.mock("@/db", () => ({ database: () => ({}), jsonb: () => ({}) }));
 vi.mock("../records", () => ({
   findMembers: async () => [],
   memberByIdOrNo: async () => null,

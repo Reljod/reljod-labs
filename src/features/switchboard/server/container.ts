@@ -1,5 +1,6 @@
 import "server-only";
 import { resumeHook, start } from "workflow/api";
+import { database } from "@/db";
 import { env as accessEnv } from "@/features/access/server/env";
 import { guestPassOf } from "@/features/access/server/repository";
 import { container } from "@/platform/services/container";
@@ -22,7 +23,6 @@ import {
   toolCall,
 } from "./calls";
 import { switchboardRate } from "./caps";
-import { sql } from "./db";
 import { env } from "./env";
 import { cannedAgent, modelAgent } from "./line";
 import { cannedNoteWriter, modelNoteWriter } from "./note-writer";
@@ -67,14 +67,14 @@ const store: SwitchboardStore = {
   ruleRows: (owner) => ruleRows(owner),
   addRuleVersion,
   emit: (owner, callId, actor, type, data) =>
-    emit(sql(), owner, callId, actor, type, data),
+    emit(database(), owner, callId, actor, type, data),
   calls: (owner) => listCalls(owner),
   async call(owner, callId) {
     const row = await callRow(owner, callId);
     return row ? toCall(row) : null;
   },
   events: (owner, callId, afterId = 0) =>
-    callEvents(owner, callId, sql(), afterId),
+    callEvents(owner, callId, database(), afterId),
   liveCallId,
   open: openCall,
   attachRun,

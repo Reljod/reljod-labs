@@ -1,9 +1,10 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import { cache } from "react";
+import { database, sql } from "@/db";
 import { issuedAfterEpoch } from "../domain/mcp-clients";
 import type { Owner } from "../domain/owner";
-import { pgCode, sql, UNDEFINED_FUNCTION, UNDEFINED_TABLE } from "./db";
+import { pgCode, UNDEFINED_FUNCTION, UNDEFINED_TABLE } from "./pg-errors";
 
 /*
  * Server-side state for the demos' MCP tokens (Client Manager, Harness,
@@ -30,8 +31,11 @@ const messageOf = (error: unknown) =>
 /** When the Owner last disconnected every MCP client (epoch ms), or null. */
 const notBeforeOf = cache(async (owner: Owner): Promise<number | null> => {
   try {
-    const [row] = await sql()<{ not_before: string }[]>`
-      select not_before from access.token_epochs where owner = ${owner}`;
+    const row = await database()
+      .selectFrom("access.token_epochs")
+      .select("not_before")
+      .where("owner", "=", owner)
+      .executeTakeFirst();
     return row?.not_before ? Date.parse(row.not_before) : null;
   } catch (error) {
     if (missing(error)) return null;
@@ -63,10 +67,15 @@ export async function issuedSinceDisconnect(
  */
 export async function disconnectMcpClientsOf(owner: Owner) {
   try {
-    await sql()`
-      insert into access.token_epochs (owner, not_before)
-      values (${owner}, ${new Date().toISOString()}::timestamptz)
-      on conflict (owner) do update set not_before = excluded.not_before`;
+    await database()
+      .insertInto("access.token_epochs")
+      .values({ owner, not_before: new Date().toISOString() })
+      .onConflict((conflict) =>
+        conflict
+          .column("owner")
+          .doUpdateSet((eb) => ({ not_before: eb.ref("excluded.not_before") })),
+      )
+      .execute();
   } catch (error) {
     throw new Error(`Could not disconnect: ${messageOf(error)}`, {
       cause: error,
@@ -81,12 +90,13 @@ export async function disconnectMcpClientsOf(owner: Owner) {
  */
 export async function redeemCodeOnce(code: string, expiresAt: number) {
   try {
-    const [row] = await sql()<{ redeemed: boolean | null }[]>`
+    // `access.redeem_oauth_code` returns boolean.
+    const { rows } = await sql<{ redeemed: boolean | null }>`
       select access.redeem_oauth_code(
         p_code_hash => ${createHash("sha256").update(code).digest("base64url")}::text,
         p_expires_at => ${new Date(expiresAt * 1000).toISOString()}::timestamptz
-      ) as redeemed`;
-    return row?.redeemed === true;
+      ) as redeemed`.execute(database());
+    return rows[0]?.redeemed === true;
   } catch (error) {
     if (missing(error)) {
       console.error(

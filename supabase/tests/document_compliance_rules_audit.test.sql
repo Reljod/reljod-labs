@@ -1,10 +1,12 @@
--- Checks the guarantees of 20261117170000_document_compliance_rules_audit.sql.
--- Run with `pnpm test:sql` (supabase/tests/run-document-compliance-rules-audit.sh,
--- a throwaway Postgres in Docker); it raises if a guarantee does not hold.
+-- Checks the guarantees of the Document compliance Rules and Audit trail
+-- (first added by 20261117170000_document_compliance_rules_audit.sql, now in
+-- the baseline). Run with `pnpm test:sql`: a fresh database built from every
+-- migration (scripts/db/test-db.mjs); it raises if a guarantee does not hold.
 
-insert into document_compliance.prescreen_runs (id, owner, status) values
-  ('11111111-1111-1111-1111-111111111111', 'guest:a', 'completed'),
-  ('22222222-2222-2222-2222-222222222222', 'guest:b', 'completed');
+insert into document_compliance.prescreen_runs
+  (id, owner, status, pack_slug, rulebook_id, rulebook_version, client_declaration, visitor_hash) values
+  ('11111111-1111-1111-1111-111111111111', 'guest:a', 'completed', 'probe', 'probe', '1', '{}', 'probe'),
+  ('22222222-2222-2222-2222-222222222222', 'guest:b', 'completed', 'probe', 'probe', '1', '{}', 'probe');
 
 -- Raises unless `sql` fails with an error that mentions `expected`. The
 -- statement runs in its own block, so the "it did not fail" error below is

@@ -13,7 +13,14 @@ import { approvalRefusal, can } from "../domain/permissions";
 import { ROLE_LABEL, type Staff } from "../domain/staff";
 import type { Actor } from "./actor";
 import { auditIn } from "./audit";
-import type { Pool, Tx } from "./db";
+import {
+  type BankDatabase,
+  inSavepoint,
+  type Json,
+  jsonb,
+  sql,
+  type Tx,
+} from "./client";
 import {
   ForbiddenError,
   fromDatabase,
@@ -154,7 +161,7 @@ export function assertAllowed(def: CommandDef, actor: Actor) {
 
 /** Runs a read command for an actor. The handler scopes everything to the Owner. */
 export async function runRead(
-  pool: Pool,
+  db: BankDatabase,
   actor: Actor,
   name: string,
   raw: unknown,
@@ -165,7 +172,7 @@ export async function runRead(
   const input = def.input.parse(raw ?? {});
   const handler = READS[def.name as CommandName];
   if (!handler) throw new NotFoundError(`"${name}" cannot be read here.`);
-  return handler(pool, actor.owner, input as never);
+  return handler(db, actor.owner, input as never);
 }
 
 const fingerprint = (def: CommandDef, input: unknown, actor: Actor) =>
@@ -207,15 +214,21 @@ async function execute(
     const gate = await handler.gate(ctx, input);
     if (gate) {
       const summary = (await handler.describe?.(ctx, input)) ?? def.title;
-      const [row] = await ctx.tx<{ id: string }[]>`
-        insert into bank.approvals (
-          owner, command, input, summary, reason, amount, requested_by,
-          requested_via, session_id
-        ) values (
-          ${ctx.owner}, ${def.name}, ${ctx.tx.json(input as never)}, ${summary},
-          ${gate.reason}, ${gate.amount ?? null}, ${ctx.actor.staff.id},
-          ${ctx.actor.via}, ${ctx.actor.sessionId ?? null}
-        ) returning id`;
+      const row = await ctx.tx
+        .insertInto("bank.approvals")
+        .values({
+          owner: ctx.owner,
+          command: def.name,
+          input: jsonb(input as Json),
+          summary,
+          reason: gate.reason,
+          amount: gate.amount ?? null,
+          requestedBy: ctx.actor.staff.id,
+          requestedVia: ctx.actor.via,
+          sessionId: ctx.actor.sessionId ?? null,
+        })
+        .returning("id")
+        .executeTakeFirst();
       if (!row) throw new Error("The Approval was not requested");
       await auditIn(
         ctx.tx,
@@ -256,14 +269,20 @@ async function park(
   // person is never asked to confirm something that cannot happen.
   if (handler.gate) await handler.gate(ctx, input);
   const summary = (await handler.describe?.(ctx, input)) ?? def.title;
-  const [row] = await ctx.tx<{ id: string; expiresAt: string }[]>`
-    insert into bank.confirmations (
-      owner, command, input, summary, requested_via, staff_id, session_id, expires_at
-    ) values (
-      ${ctx.owner}, ${def.name}, ${ctx.tx.json(input as never)}, ${summary},
-      ${ctx.actor.via}, ${ctx.actor.staff.id}, ${ctx.actor.sessionId ?? null},
-      now() + make_interval(mins => ${LIMITS.confirmationMinutes})
-    ) returning id, expires_at`;
+  const row = await ctx.tx
+    .insertInto("bank.confirmations")
+    .values({
+      owner: ctx.owner,
+      command: def.name,
+      input: jsonb(input as Json),
+      summary,
+      requestedVia: ctx.actor.via,
+      staffId: ctx.actor.staff.id,
+      sessionId: ctx.actor.sessionId ?? null,
+      expiresAt: sql<string>`now() + make_interval(mins => ${LIMITS.confirmationMinutes})`,
+    })
+    .returning(["id", "expiresAt"])
+    .executeTakeFirst();
   if (!row) throw new Error("The confirmation was not requested");
   await auditIn(
     ctx.tx,
@@ -301,9 +320,13 @@ async function makerOf(
   owner: Actor["owner"],
   staffId: string,
 ): Promise<Staff> {
-  const [staff] = await tx<Staff[]>`
-    select id, key, name, title, role, initials from bank.staff
-    where owner = ${owner} and id = ${staffId}`;
+  const staff = await tx
+    .selectFrom("bank.staff")
+    .select(["id", "key", "name", "title", "role", "initials"])
+    .where("owner", "=", owner)
+    .where("id", "=", staffId)
+    .$narrowType<{ role: Staff["role"] }>()
+    .executeTakeFirst();
   if (!staff)
     throw new NotFoundError(
       "The Staff member who asked is no longer in this bank.",
@@ -336,12 +359,8 @@ async function runParked(
   }
   const input = def.input.parse(parked.input);
   try {
-    const outcome = await ctx.tx.savepoint(async (inner) =>
-      execute(
-        { ...ctx, tx: inner as unknown as Tx, actor: maker, approved },
-        def,
-        input,
-      ),
+    const outcome = await inSavepoint(ctx.tx, "parked", () =>
+      execute({ ...ctx, actor: maker, approved }, def, input),
     );
     return { outcome, error: null };
   } catch (thrown) {
@@ -355,13 +374,25 @@ async function decideApproval(
   ctx: Ctx,
   input: CommandInput<"decide_approval">,
 ): Promise<WriteOutcome> {
-  const [approval] = await ctx.tx<
-    (Parked & { requestedBy: string; requestedVia: Via; summary: string })[]
-  >`
-    select id, command, input, status, requested_by, requested_by as staff_id,
-           requested_via, requested_via as via, session_id, summary
-    from bank.approvals where owner = ${ctx.owner} and id = ${input.approvalId}
-    for update`;
+  const approval = await ctx.tx
+    .selectFrom("bank.approvals")
+    .select([
+      "id",
+      "command",
+      "input",
+      "status",
+      "requestedBy",
+      "requestedBy as staffId",
+      "requestedVia",
+      "requestedVia as via",
+      "sessionId",
+      "summary",
+    ])
+    .where("owner", "=", ctx.owner)
+    .where("id", "=", input.approvalId)
+    .forUpdate()
+    .$narrowType<{ requestedVia: Via; via: Via }>()
+    .executeTakeFirst();
   if (!approval) throw new NotFoundError("That Approval is not in this bank.");
   if (approval.status !== "pending") {
     throw new StateError(`That Approval was already ${approval.status}.`);
@@ -372,10 +403,16 @@ async function decideApproval(
   if (refusal) throw new ForbiddenError(refusal);
   const note = input.note ?? "";
   if (input.decision === "reject") {
-    await ctx.tx`
-      update bank.approvals set status = 'rejected', decided_by = ${ctx.actor.staff.id},
-             decision_note = ${note}, decided_at = now()
-      where id = ${approval.id}`;
+    await ctx.tx
+      .updateTable("bank.approvals")
+      .set({
+        status: "rejected",
+        decidedBy: ctx.actor.staff.id,
+        decisionNote: note,
+        decidedAt: sql<string>`now()`,
+      })
+      .where("id", "=", approval.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -393,12 +430,17 @@ async function decideApproval(
     };
   }
   const { outcome, error } = await runParked(ctx, approval, true);
-  await ctx.tx`
-    update bank.approvals set status = ${error ? "failed" : "approved"},
-           decided_by = ${ctx.actor.staff.id},
-           decision_note = ${error ?? note}, decided_at = now(),
-           result = ${ctx.tx.json((outcome ?? { error }) as never)}
-    where id = ${approval.id}`;
+  await ctx.tx
+    .updateTable("bank.approvals")
+    .set({
+      status: error ? "failed" : "approved",
+      decidedBy: ctx.actor.staff.id,
+      decisionNote: error ?? note,
+      decidedAt: sql<string>`now()`,
+      result: jsonb((outcome ?? { error }) as Json),
+    })
+    .where("id", "=", approval.id)
+    .execute();
   await auditIn(
     ctx.tx,
     { actor: ctx.actor },
@@ -428,20 +470,35 @@ async function confirmRequest(
   ctx: Ctx,
   input: CommandInput<"confirm_request">,
 ): Promise<WriteOutcome> {
-  const [confirmation] = await ctx.tx<(Parked & { summary: string })[]>`
-    select id, command, input, status, staff_id, requested_via as via,
-           session_id, summary, expires_at <= now() as expired
-    from bank.confirmations where owner = ${ctx.owner} and id = ${input.confirmationId}
-    for update`;
+  const confirmation = await ctx.tx
+    .selectFrom("bank.confirmations")
+    .select((eb) => [
+      "id",
+      "command",
+      "input",
+      "status",
+      "staffId",
+      "requestedVia as via",
+      "sessionId",
+      "summary",
+      eb("expiresAt", "<=", sql<string>`now()`).as("expired"),
+    ])
+    .where("owner", "=", ctx.owner)
+    .where("id", "=", input.confirmationId)
+    .forUpdate()
+    .$narrowType<{ via: Via; expired: boolean }>()
+    .executeTakeFirst();
   if (!confirmation)
     throw new NotFoundError("That request is not in this bank.");
   if (confirmation.status !== "pending") {
     throw new StateError(`That request was already ${confirmation.status}.`);
   }
   if (confirmation.expired) {
-    await ctx.tx`
-      update bank.confirmations set status = 'expired', decided_at = now()
-      where id = ${confirmation.id}`;
+    await ctx.tx
+      .updateTable("bank.confirmations")
+      .set({ status: "expired", decidedAt: sql<string>`now()` })
+      .where("id", "=", confirmation.id)
+      .execute();
     return {
       status: "done",
       message: "That request ran out of time. Ask the Teller again.",
@@ -449,9 +506,11 @@ async function confirmRequest(
     };
   }
   if (input.decision === "decline") {
-    await ctx.tx`
-      update bank.confirmations set status = 'declined', decided_at = now()
-      where id = ${confirmation.id}`;
+    await ctx.tx
+      .updateTable("bank.confirmations")
+      .set({ status: "declined", decidedAt: sql<string>`now()` })
+      .where("id", "=", confirmation.id)
+      .execute();
     await auditIn(
       ctx.tx,
       { actor: ctx.actor },
@@ -469,11 +528,15 @@ async function confirmRequest(
     };
   }
   const { outcome, error } = await runParked(ctx, confirmation, false);
-  await ctx.tx`
-    update bank.confirmations set status = ${error ? "failed" : "confirmed"},
-           decided_at = now(),
-           result = ${ctx.tx.json((outcome ?? { message: error }) as never)}
-    where id = ${confirmation.id}`;
+  await ctx.tx
+    .updateTable("bank.confirmations")
+    .set({
+      status: error ? "failed" : "confirmed",
+      decidedAt: sql<string>`now()`,
+      result: jsonb((outcome ?? { message: error }) as Json),
+    })
+    .where("id", "=", confirmation.id)
+    .execute();
   await auditIn(
     ctx.tx,
     { actor: ctx.actor },
@@ -511,7 +574,7 @@ export type WriteOptions = {
 
 /** Runs a write command for an actor, in one transaction. Throws typed errors. */
 export async function runWrite(
-  pool: Pool,
+  db: BankDatabase,
   actor: Actor,
   name: string,
   raw: unknown,
@@ -526,15 +589,18 @@ export async function runWrite(
     throw new InvalidError("An idempotency key is 8 to 120 characters.");
   }
   try {
-    return (await pool.begin(async (tx) => {
+    return await db.transaction().execute(async (tx) => {
       if (key) {
-        const [prior] = await tx<{ result: WriteOutcome | null }[]>`
+        // `bank.begin_command(...) returns jsonb`: the first run's outcome, or null.
+        const {
+          rows: [prior],
+        } = await sql<{ result: WriteOutcome | null }>`
           select bank.begin_command(
             ${actor.owner}, ${key}, ${def.name}, ${fingerprint(def, input, actor)}
-          ) as result`;
+          ) as result`.execute(tx);
         if (prior?.result) return prior.result;
       }
-      const ctx = await contextFor(tx as unknown as Tx, actor);
+      const ctx = await contextFor(tx, actor);
       let outcome: WriteOutcome;
       if (def.name === "decide_approval") {
         outcome = await decideApproval(
@@ -552,10 +618,13 @@ export async function runWrite(
         outcome = await execute(ctx, def, input);
       }
       if (key) {
-        await tx`select bank.finish_command(${actor.owner}, ${key}, ${tx.json(outcome as never)})`;
+        // `bank.finish_command(...) returns void`.
+        await sql`select bank.finish_command(${actor.owner}, ${key}, ${jsonb(outcome as Json)})`.execute(
+          tx,
+        );
       }
       return outcome;
-    })) as WriteOutcome;
+    });
   } catch (error) {
     throw fromDatabase(error);
   }

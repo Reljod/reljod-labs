@@ -4,13 +4,16 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 vi.mock("server-only", () => ({}));
 
 /*
- * Against a real Postgres: `LIMITER_DB_TEST=1` with `DATABASE_URL` (or
- * `DEMO_TEST_DATABASE_URL`). It writes a few `floorwalk.rate_hits` and
+ * Against a real Postgres: `DEMO_TEST_DATABASE_URL` (`pnpm test:demo-db`), or
+ * `LIMITER_DB_TEST=1` with `DATABASE_URL`. It writes a few `floorwalk.rate_hits` and
  * `prism.rate_hits` rows under a random visitor hash and deletes them after.
  * The e2e suite is a trusted visitor and never reaches this SQL.
  */
 const url = process.env.DEMO_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
-const run = process.env.LIMITER_DB_TEST === "1" && Boolean(url);
+// The throwaway database of `pnpm test:demo-db` always; DATABASE_URL only when asked.
+const run =
+  Boolean(process.env.DEMO_TEST_DATABASE_URL) ||
+  (process.env.LIMITER_DB_TEST === "1" && Boolean(url));
 
 describe.skipIf(!run)(
   "pgRateLimiter on Postgres",
@@ -18,12 +21,17 @@ describe.skipIf(!run)(
   async () => {
     if (url) vi.stubEnv("DATABASE_URL", url);
     const { createPool } = await import("@/server/postgres");
+    const { kysely } = await import("@/db/connect");
     const { pgRateLimiter } = await import("./limiter");
     const { LimitError } = await import("../errors");
     // Collected (not run) even when skipped: no pool without a database.
     const pool = run
       ? createPool(2)
       : (null as unknown as ReturnType<typeof createPool>);
+    // The limiter's typed client, on this test's pool (ended below).
+    const client = run
+      ? kysely(pool)
+      : (null as unknown as ReturnType<typeof kysely>);
     const who = { hash: `test-${randomUUID()}`, trusted: false };
 
     afterAll(async () => {
@@ -35,7 +43,7 @@ describe.skipIf(!run)(
     it("refuses the hit past a visitor's cap and records nothing for it", async () => {
       const limiter = pgRateLimiter<"walk" | "ask">({
         table: "floorwalk.rate_hits",
-        db: () => pool,
+        db: () => client,
         caps: {
           walk: [
             { scope: "visitor", window: "hour", max: 2, message: "two walks" },
@@ -59,7 +67,7 @@ describe.skipIf(!run)(
     it("never lets two requests at once both take the last place", async () => {
       const limiter = pgRateLimiter<"upload">({
         table: "floorwalk.rate_hits",
-        db: () => pool,
+        db: () => client,
         caps: {
           upload: [{ scope: "visitor", window: "day", max: 1, message: "one" }],
         },
@@ -77,7 +85,7 @@ describe.skipIf(!run)(
         table: "prism.rate_hits",
         units: true,
         owner: true,
-        db: () => pool,
+        db: () => client,
         caps: {
           refract: [
             {

@@ -1,5 +1,6 @@
 import { getWorkflowMetadata, sleep } from "workflow";
 import type { Owner } from "@/features/access/domain/owner";
+import { bankToday, type Json, jsonb, sql } from "../core/client";
 import {
   clearPayment,
   EOD_STEPS,
@@ -12,7 +13,7 @@ import { notify } from "../core/ledger";
 import { disburseLoan } from "../core/write-cards-loans";
 import type { BankDate } from "../domain/dates";
 import { formatMoney } from "../domain/money";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import { fileIssue, syncRequest, tellLive, triageRequest } from "./growth";
 import { closeRun, noteRun, openRun } from "./run-log";
 
@@ -79,7 +80,7 @@ const message_ = (error: unknown) =>
 
 async function lookAtPayment(owner: Owner, id: string, paymentId: string) {
   "use step";
-  const result = await clearPayment(sql(), owner, paymentId);
+  const result = await clearPayment(bankDb(), owner, paymentId);
   await noteRun({
     owner,
     id,
@@ -120,7 +121,7 @@ export async function bankClearPayment(message: Message, paymentId: string) {
 
 async function lookAtAlert(owner: Owner, id: string, alertId: string) {
   "use step";
-  const result = await reviewDeadline(sql(), owner, alertId);
+  const result = await reviewDeadline(bankDb(), owner, alertId);
   await noteRun({
     owner,
     id,
@@ -160,29 +161,31 @@ export async function bankReviewAlert(message: Message, alertId: string) {
 
 async function payOutLoan(owner: Owner, id: string, loanId: string) {
   "use step";
-  const result = await sql().begin(async (tx) => {
-    const [clock] = await tx<
-      { today: BankDate }[]
-    >`select bank.today(${owner}) as today`;
-    const paid = await disburseLoan(
-      tx as never,
-      owner,
-      loanId,
-      clock?.today as BankDate,
-    );
-    await notify(tx as never, owner, {
-      customerId: paid.customerId,
-      kind: "loan",
-      title: paid.disbursed
-        ? "Your loan was paid out"
-        : "Your loan could not be paid out",
-      body: paid.disbursed
-        ? `${formatMoney(paid.principal)} for loan ${paid.number} is in your account. Your repayment schedule is ready.`
-        : `Loan ${paid.number}: ${paid.reason}.`,
-      fanout: false,
+  const result = await bankDb()
+    .transaction()
+    .execute(async (tx) => {
+      const clock = await tx
+        .selectNoFrom(bankToday(owner).as("today"))
+        .executeTakeFirst();
+      const paid = await disburseLoan(
+        tx,
+        owner,
+        loanId,
+        clock?.today as BankDate,
+      );
+      await notify(tx, owner, {
+        customerId: paid.customerId,
+        kind: "loan",
+        title: paid.disbursed
+          ? "Your loan was paid out"
+          : "Your loan could not be paid out",
+        body: paid.disbursed
+          ? `${formatMoney(paid.principal)} for loan ${paid.number} is in your account. Your repayment schedule is ready.`
+          : `Loan ${paid.number}: ${paid.reason}.`,
+        fanout: false,
+      });
+      return paid;
     });
-    return paid;
-  });
   await noteRun({
     owner,
     id,
@@ -226,7 +229,7 @@ async function buildStatement(
   end: BankDate,
 ) {
   "use step";
-  const built = await generateStatement(sql(), owner, accountId, start, end);
+  const built = await generateStatement(bankDb(), owner, accountId, start, end);
   await noteRun({
     owner,
     id,
@@ -275,14 +278,14 @@ export async function bankGenerateStatement(
 
 async function datesOwed(owner: Owner, through: BankDate) {
   "use step";
-  return eodDates(sql(), owner, through);
+  return eodDates(bankDb(), owner, through);
 }
 
 async function endOfDay(owner: Owner, id: string, date: BankDate) {
   "use step";
   const lines: string[] = [];
   for (const step of EOD_STEPS)
-    lines.push(await runEodStep(sql(), owner, date, step));
+    lines.push(await runEodStep(bankDb(), owner, date, step));
   await noteRun({
     owner,
     id,
@@ -334,11 +337,17 @@ async function deliver(
 ) {
   "use step";
   // The email and push channels are simulated: delivery is recording it.
-  await sql()`
-    update bank.notifications
-    set delivered = delivered || ${sql().json([channel])}::jsonb
-    where owner = ${owner} and id = ${notificationId}
-      and not delivered @> ${sql().json([channel])}::jsonb`;
+  await bankDb()
+    .updateTable("bank.notifications")
+    .set((eb) => ({
+      delivered: sql<Json>`${eb.ref("delivered")} || ${jsonb([channel])}`,
+    }))
+    .where("owner", "=", owner)
+    .where("id", "=", notificationId)
+    .where(
+      (eb) => sql<boolean>`not ${eb.ref("delivered")} @> ${jsonb([channel])}`,
+    )
+    .execute();
   return channel;
 }
 

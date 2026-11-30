@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type APIRequestContext, expect, test } from "@playwright/test";
-import postgres from "postgres";
+import { connect, type Json, jsonb } from "../src/db/connect";
 import {
   DEFAULT_MODELS,
   DEFAULT_RULEBOOK,
@@ -20,13 +20,7 @@ import {
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
 
-const sql = postgres(process.env.DATABASE_URL ?? "", {
-  prepare: false,
-  max_pipeline: 1,
-  max: 1,
-  connect_timeout: 15,
-  onnotice: () => {},
-});
+const db = connect(process.env.DATABASE_URL ?? "");
 
 /** Another Owner, whose Run the suite must not reach by id. */
 const OTHER_OWNER = `host:${randomUUID()}`;
@@ -38,15 +32,24 @@ const DOCUMENT = {
 
 async function clean() {
   // A Run's events and model calls cascade from it.
-  await sql`delete from name_extraction.runs where owner = 'e2e' or owner = ${OTHER_OWNER}`;
-  await sql`delete from name_extraction.rulebooks where owner = 'e2e'`;
-  await sql`delete from name_extraction.uploads where owner = 'e2e'`;
+  await db
+    .deleteFrom("name_extraction.runs")
+    .where("owner", "in", ["e2e", OTHER_OWNER])
+    .execute();
+  await db
+    .deleteFrom("name_extraction.rulebooks")
+    .where("owner", "=", "e2e")
+    .execute();
+  await db
+    .deleteFrom("name_extraction.uploads")
+    .where("owner", "=", "e2e")
+    .execute();
 }
 
 test.beforeAll(clean);
 test.afterAll(async () => {
   if (process.env.E2E_KEEP_RUNS !== "1") await clean();
-  await sql.end();
+  await db.destroy();
 });
 
 type RunDetail = {
@@ -172,16 +175,20 @@ test("a Rulebook saves as a new version and an earlier one restores", async ({
 test("another Owner's Run answers 404 on every route, as if it did not exist", async ({
   request,
 }) => {
-  const [row] = await sql<{ id: string }[]>`
-    insert into name_extraction.runs (
-      owner, visitor_hash, title, pages, source, models, rulebook_version, rulebook
-    ) values (
-      ${OTHER_OWNER}, 'someone', 'Not yours', 10,
-      ${sql.json({ kind: "corpus", corpusId: DOCUMENT.id })},
-      ${sql.json(DEFAULT_MODELS)}, 0, ${sql.json(DEFAULT_RULEBOOK as never)}
-    )
-    returning id
-  `;
+  const row = await db
+    .insertInto("name_extraction.runs")
+    .values({
+      owner: OTHER_OWNER,
+      visitor_hash: "someone",
+      title: "Not yours",
+      pages: 10,
+      source: jsonb({ kind: "corpus", corpusId: DOCUMENT.id }),
+      models: jsonb(DEFAULT_MODELS),
+      rulebook_version: 0,
+      rulebook: jsonb(DEFAULT_RULEBOOK as Json),
+    })
+    .returning("id")
+    .executeTakeFirstOrThrow();
   const theirs = row.id;
   const root = "/api/name-extraction";
   for (const response of [
@@ -199,8 +206,10 @@ test("another Owner's Run answers 404 on every route, as if it did not exist", a
     ((await list.json()) as { id: string }[]).map((item) => item.id),
   ).not.toContain(theirs);
   // And it was not stopped.
-  const [after] = await sql<{ status: string }[]>`
-    select status from name_extraction.runs where id = ${theirs}
-  `;
+  const after = await db
+    .selectFrom("name_extraction.runs")
+    .select("status")
+    .where("id", "=", theirs)
+    .executeTakeFirstOrThrow();
   expect(after.status).toBe("queued");
 });

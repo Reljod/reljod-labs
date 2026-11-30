@@ -1,8 +1,8 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 import { Sandbox } from "@vercel/sandbox";
+import { database } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
-import { db } from "@/server/postgres";
 import { LIMITS } from "../../domain/limits";
 import { BUCKET, env } from "../env";
 import { SandboxUnavailable } from "../errors";
@@ -191,13 +191,14 @@ async function command(sandbox: Sandbox, job: Job, seconds: number) {
 
 /** Puts Uploads the Sandbox has lost (it was rebuilt, or its files expired) back from Storage. */
 async function restoreUploads(owner: Owner, sandbox: Sandbox, names: string[]) {
-  const sql = db();
-  const rows = await sql<
-    { table_name: string; storage_path: string; format: string }[]
-  >`
-    select table_name, storage_path, format
-    from canvas.uploads
-    where owner = ${owner} and status = 'ready' and table_name in ${sql(names)}`;
+  if (names.length === 0) return;
+  const rows = await database()
+    .selectFrom("canvas.uploads")
+    .select(["table_name", "storage_path", "format"])
+    .where("owner", "=", owner)
+    .where("status", "=", "ready")
+    .where("table_name", "in", names)
+    .execute();
   for (const row of rows) {
     const file = await storage().from(BUCKET).download(row.storage_path);
     if (file.error || !file.data) continue;

@@ -10,6 +10,8 @@ Keep every check loop fast. A pull request's CI, an agent's own verification and
 
 Fast, and never a required check for e2e.
 
+- `.github/workflows/db.yml` checks the migrations and the typed client on every pull request, with no secrets: the migration rules, a fresh database built from every migration, the generated types, the DDL guard and the `*.db.test.ts` suites against that database. `db-apply.yml` (by hand, the owner's approval) is the only thing that changes the live schema, and `db-drift.yml` checks it nightly. All three: `docs/engineering/database.md`.
+
 - `.github/workflows/ci.yml` runs `test`, `lint` and `typecheck` in parallel, with no secrets and no build (the Vercel preview builds the pull request).
 - `.github/workflows/e2e-changed.yml` runs only the end-to-end tests the pull request adds or changes (`scripts/e2e-select.mjs`: a test is picked when the diff touches its lines; the whole spec runs when the spec is serial or the change can reach several tests, such as a `test.use`, a hook or a line above the first test) against a production build, keeping its rows (`E2E_KEEP_RUNS=1`; the run on `main` cleans up).
 - It runs the pull request's code with the app's secrets, so it is opt-in, per commit, by a person:

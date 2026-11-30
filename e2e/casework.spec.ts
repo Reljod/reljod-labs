@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type APIRequestContext, expect, test } from "@playwright/test";
-import postgres from "postgres";
+import { connect } from "../src/db/connect";
 
 /*
  * Casework (Teller) on its REST routes, stubbed (the e2e default): the
@@ -14,26 +14,23 @@ import postgres from "postgres";
 test.describe.configure({ mode: "serial" });
 test.setTimeout(180_000);
 
-const sql = postgres(process.env.DATABASE_URL ?? "", {
-  prepare: false,
-  max_pipeline: 1,
-  max: 1,
-  connect_timeout: 15,
-  onnotice: () => {},
-});
+const db = connect(process.env.DATABASE_URL ?? "");
 
 /** Another Owner's Desk and Run, to reach by id. */
 const OTHER_OWNER = `host:${randomUUID()}`;
 
 async function clean() {
   // Runs, Messages, chat turns and model calls cascade from the Desk.
-  await sql`delete from casework.sessions where owner = 'e2e' or owner = ${OTHER_OWNER}`;
+  await db
+    .deleteFrom("casework.sessions")
+    .where("owner", "in", ["e2e", OTHER_OWNER])
+    .execute();
 }
 
 test.beforeAll(clean);
 test.afterAll(async () => {
   if (process.env.E2E_KEEP_RUNS !== "1") await clean();
-  await sql.end();
+  await db.destroy();
 });
 
 type Folder = {
@@ -166,13 +163,23 @@ test("a Run waiting on a Question stops, and its stream says so", async ({
 
 test("another Owner's Run is not there, by any route", async ({ request }) => {
   await openDesk(request);
-  const [theirs] = await sql<{ id: string }[]>`
-    insert into casework.sessions (visitor_hash, owner)
-    values ('e2e-other', ${OTHER_OWNER}) returning id`;
-  const [run] = await sql<{ id: string }[]>`
-    insert into casework.runs (session_id, jobs, document_ids, visitor_hash, status, workflow_run_id)
-    values (${theirs?.id ?? ""}, '{sort}', '{}', 'e2e-other', 'running', 'wrun_not_real')
-    returning id`;
+  const theirs = await db
+    .insertInto("casework.sessions")
+    .values({ visitor_hash: "e2e-other", owner: OTHER_OWNER })
+    .returning("id")
+    .executeTakeFirst();
+  const run = await db
+    .insertInto("casework.runs")
+    .values({
+      session_id: theirs?.id ?? "",
+      jobs: ["sort"],
+      document_ids: [],
+      visitor_hash: "e2e-other",
+      status: "running",
+      workflow_run_id: "wrun_not_real",
+    })
+    .returning("id")
+    .executeTakeFirst();
   const runId = run?.id ?? "";
 
   const read = await request.get(`/api/casework/runs/${runId}/events`);
@@ -183,7 +190,10 @@ test("another Owner's Run is not there, by any route", async ({ request }) => {
     data: { deskId: theirs?.id },
   });
   expect(open.status()).toBe(404);
-  const [still] = await sql<{ status: string }[]>`
-    select status from casework.runs where id = ${runId}`;
+  const still = await db
+    .selectFrom("casework.runs")
+    .select("status")
+    .where("id", "=", runId)
+    .executeTakeFirst();
   expect(still?.status).toBe("running");
 });

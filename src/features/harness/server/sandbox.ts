@@ -1,5 +1,6 @@
 import "server-only";
 import { Sandbox } from "@vercel/sandbox";
+import { database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { NotFoundError } from "@/platform/errors";
 import {
@@ -11,7 +12,6 @@ import {
   type SandboxRunResult,
   sessionSandboxName,
 } from "../domain/sandbox";
-import { sql } from "./db";
 import { env } from "./env";
 import { sandboxUnavailable } from "./errors";
 import type { SessionSandboxes } from "./ports";
@@ -219,12 +219,24 @@ export async function execIn(
 /** Bookkeeping for the `sandboxes` row. Never fails the command. */
 async function touch(owner: Owner, sessionId: string) {
   try {
-    await sql()`
-      insert into harness.sandboxes (session_id, owner, container, status)
-      values (${sessionId}, ${owner}, ${sessionSandboxName(sessionId)}, 'ready')
-      on conflict (session_id) do update
-        set status = excluded.status, last_used_at = now()
-        where harness.sandboxes.owner = excluded.owner`;
+    await database()
+      .insertInto("harness.sandboxes")
+      .values({
+        session_id: sessionId,
+        owner,
+        container: sessionSandboxName(sessionId),
+        status: "ready",
+      })
+      .onConflict((oc) =>
+        oc
+          .column("session_id")
+          .doUpdateSet((eb) => ({
+            status: eb.ref("excluded.status"),
+            last_used_at: sql<string>`now()`,
+          }))
+          .whereRef("harness.sandboxes.owner", "=", "excluded.owner"),
+      )
+      .execute();
   } catch (error) {
     console.error("[harness] sandbox bookkeeping failed", error);
   }

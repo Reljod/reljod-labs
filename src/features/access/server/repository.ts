@@ -1,20 +1,10 @@
 import "server-only";
+import { database, type Row, sql } from "@/db";
 import { LIMITS } from "../domain/guest-pass";
-import { pgCode, sql, UNDEFINED_FUNCTION } from "./db";
+import { pgCode, UNDEFINED_FUNCTION } from "./pg-errors";
 import { supabase } from "./supabase";
 
 export type AttemptKind = "code" | "sign_in";
-
-export type GuestPassRow = {
-  id: string;
-  label: string;
-  created_at: string;
-  expires_at: string;
-  max_devices: number;
-  revoked_at: string | null;
-  renewed_at: string | null;
-  deleted_at: string | null;
-};
 
 const PASS_COLUMNS = [
   "id",
@@ -26,6 +16,15 @@ const PASS_COLUMNS = [
   "renewed_at",
   "deleted_at",
 ] as const;
+
+/** A Guest pass as the app sees it: every column but its code's hash and creator. */
+export type GuestPassRow = Pick<
+  Row<"access.guest_passes">,
+  (typeof PASS_COLUMNS)[number]
+>;
+
+/** The pass columns, read through the alias `p`. */
+const PASS_COLUMNS_OF_P = PASS_COLUMNS.map((column) => `p.${column}` as const);
 
 /** Runs a query, and names what failed when it does. */
 async function attempt<T>(what: string, run: () => Promise<T>): Promise<T> {
@@ -45,15 +44,14 @@ async function attempt<T>(what: string, run: () => Promise<T>): Promise<T> {
 export async function guestPassOf(
   userId: string,
 ): Promise<GuestPassRow | null> {
-  const db = sql();
-  const [pass] = await attempt(
-    "Could not load the Guest pass",
-    () => db<GuestPassRow[]>`
-      select ${db(PASS_COLUMNS.map((column) => `p.${column}`))}
-      from access.guest_sessions s
-      join access.guest_passes p on p.id = s.guest_pass_id
-      where s.user_id = ${userId}::uuid
-      limit 1`,
+  const pass = await attempt("Could not load the Guest pass", () =>
+    database()
+      .selectFrom("access.guest_sessions as s")
+      .innerJoin("access.guest_passes as p", "p.id", "s.guest_pass_id")
+      .select(PASS_COLUMNS_OF_P)
+      .where("s.user_id", "=", userId)
+      .limit(1)
+      .executeTakeFirst(),
   );
   return pass ?? null;
 }
@@ -64,25 +62,30 @@ export async function guestPassOf(
  * Mirrors the checks in `access.redeem_guest_pass`: change them together.
  */
 export async function codeLooksGood(codeHash: string, userId: string | null) {
-  const db = sql();
   // One round trip: the pass by its code (unique), with the other devices on it.
-  const [pass] = await attempt(
-    "Could not look up the Guest code",
-    () => db<
-      {
-        expires_at: string;
-        max_devices: number;
-        revoked_at: string | null;
-        deleted_at: string | null;
-        others: number;
-      }[]
-    >`
-      select p.expires_at, p.max_devices, p.revoked_at, p.deleted_at,
-        (select count(*)::int from access.guest_sessions s
-          where s.guest_pass_id = p.id
-            ${userId ? db`and s.user_id <> ${userId}::uuid` : db``}) as others
-      from access.guest_passes p
-      where p.code_hash = ${codeHash}`,
+  const pass = await attempt("Could not look up the Guest code", () =>
+    database()
+      .selectFrom("access.guest_passes as p")
+      .select((eb) => [
+        "p.expires_at",
+        "p.max_devices",
+        "p.revoked_at",
+        "p.deleted_at",
+        eb
+          .selectFrom("access.guest_sessions as s")
+          .select((inner) =>
+            inner.cast<number>(inner.fn.countAll(), "integer").as("n"),
+          )
+          .whereRef("s.guest_pass_id", "=", "p.id")
+          .$if(userId !== null, (query) =>
+            query.where("s.user_id", "<>", userId as string),
+          )
+          .$asScalar()
+          .$notNull()
+          .as("others"),
+      ])
+      .where("p.code_hash", "=", codeHash)
+      .executeTakeFirst(),
   );
   if (
     !pass ||
@@ -91,7 +94,7 @@ export async function codeLooksGood(codeHash: string, userId: string | null) {
     Date.parse(pass.expires_at) <= Date.now()
   )
     return false;
-  return (pass.others ?? 0) < pass.max_devices;
+  return pass.others < pass.max_devices;
 }
 
 /** Binds an Auth user to the pass the code names. Null when it is refused. */
@@ -100,15 +103,17 @@ export async function redeem(input: {
   userId: string;
   visitorHash: string;
 }) {
-  const [row] = await attempt(
-    "Could not redeem the Guest code",
-    () => sql()<{ pass_id: string; pass_expires_at: string }[]>`
+  // `access.redeem_guest_pass` returns table(pass_id uuid, pass_label text,
+  // pass_expires_at timestamptz).
+  const { rows } = await attempt("Could not redeem the Guest code", () =>
+    sql<{ pass_id: string; pass_expires_at: string }>`
       select pass_id, pass_expires_at from access.redeem_guest_pass(
         p_code_hash => ${input.codeHash}::text,
         p_user_id => ${input.userId}::uuid,
         p_visitor_hash => ${input.visitorHash}::text
-      )`,
+      )`.execute(database()),
   );
+  const row = rows[0];
   return row ? { passId: row.pass_id, expiresAt: row.pass_expires_at } : null;
 }
 
@@ -119,11 +124,14 @@ export async function deleteGuest(userId: string) {
 }
 
 export async function countLivePasses() {
-  const [row] = await attempt(
-    "Could not count Guest passes",
-    () => sql()<{ count: number }[]>`
-      select count(*)::int as count from access.guest_passes
-      where revoked_at is null and deleted_at is null and expires_at > now()`,
+  const row = await attempt("Could not count Guest passes", () =>
+    database()
+      .selectFrom("access.guest_passes")
+      .select((eb) => eb.cast<number>(eb.fn.countAll(), "integer").as("count"))
+      .where("revoked_at", "is", null)
+      .where("deleted_at", "is", null)
+      .where("expires_at", ">", sql<string>`now()`)
+      .executeTakeFirst(),
   );
   return row?.count ?? 0;
 }
@@ -135,17 +143,18 @@ export async function insertGuestPass(input: {
   expiresAt: Date;
   maxDevices: number;
 }) {
-  const db = sql();
-  const [pass] = await attempt(
-    "Could not create the Guest pass",
-    () => db<GuestPassRow[]>`
-      insert into access.guest_passes
-        (label, code_hash, created_by, expires_at, max_devices)
-      values (
-        ${input.label}, ${input.codeHash}, ${input.createdBy},
-        ${input.expiresAt.toISOString()}::timestamptz, ${input.maxDevices}
-      )
-      returning ${db(PASS_COLUMNS)}`,
+  const pass = await attempt("Could not create the Guest pass", () =>
+    database()
+      .insertInto("access.guest_passes")
+      .values({
+        label: input.label,
+        code_hash: input.codeHash,
+        created_by: input.createdBy,
+        expires_at: input.expiresAt.toISOString(),
+        max_devices: input.maxDevices,
+      })
+      .returning(PASS_COLUMNS)
+      .executeTakeFirst(),
   );
   if (!pass) throw new Error("Could not create the Guest pass: no row");
   return pass;
@@ -153,36 +162,46 @@ export async function insertGuestPass(input: {
 
 /** The newest Guest passes, each with how many browsers redeemed it. */
 export async function listGuestPasses() {
-  const db = sql();
-  return attempt(
-    "Could not list Guest passes",
-    () => db<(GuestPassRow & { devices: number })[]>`
-      select ${db(PASS_COLUMNS.map((column) => `p.${column}`))},
-        (select count(*)::int from access.guest_sessions s
-          where s.guest_pass_id = p.id) as devices
-      from access.guest_passes p
-      order by p.created_at desc
-      limit 100`,
+  return attempt("Could not list Guest passes", () =>
+    database()
+      .selectFrom("access.guest_passes as p")
+      .select((eb) => [
+        ...PASS_COLUMNS_OF_P,
+        eb
+          .selectFrom("access.guest_sessions as s")
+          .select((inner) =>
+            inner.cast<number>(inner.fn.countAll(), "integer").as("n"),
+          )
+          .whereRef("s.guest_pass_id", "=", "p.id")
+          .$asScalar()
+          .$notNull()
+          .as("devices"),
+      ])
+      .orderBy("p.created_at", "desc")
+      .limit(100)
+      .execute(),
   );
 }
 
 export async function revokeGuestPass(id: string) {
-  await attempt(
-    "Could not revoke the Guest pass",
-    () => sql()`
-      update access.guest_passes set revoked_at = now()
-      where id = ${id}::uuid and revoked_at is null`,
+  await attempt("Could not revoke the Guest pass", () =>
+    database()
+      .updateTable("access.guest_passes")
+      .set({ revoked_at: sql<string>`now()` })
+      .where("id", "=", id)
+      .where("revoked_at", "is", null)
+      .execute(),
   );
 }
 
 /** The pass, if it is one of the Host's to manage. */
 export async function guestPassById(id: string): Promise<GuestPassRow | null> {
-  const db = sql();
-  const [pass] = await attempt(
-    "Could not load the Guest pass",
-    () => db<GuestPassRow[]>`
-      select ${db(PASS_COLUMNS)} from access.guest_passes
-      where id = ${id}::uuid`,
+  const pass = await attempt("Could not load the Guest pass", () =>
+    database()
+      .selectFrom("access.guest_passes")
+      .select(PASS_COLUMNS)
+      .where("id", "=", id)
+      .executeTakeFirst(),
   );
   return pass ?? null;
 }
@@ -192,14 +211,17 @@ export async function guestPassById(id: string): Promise<GuestPassRow | null> {
  * Guests' data was kept under the pass, so it is all still there.
  */
 export async function extendGuestPass(id: string, expiresAt: Date, now: Date) {
-  await attempt(
-    "Could not extend the Guest pass",
-    () => sql()`
-      update access.guest_passes
-      set expires_at = ${expiresAt.toISOString()}::timestamptz,
-        renewed_at = ${now.toISOString()}::timestamptz,
-        revoked_at = null
-      where id = ${id}::uuid and deleted_at is null`,
+  await attempt("Could not extend the Guest pass", () =>
+    database()
+      .updateTable("access.guest_passes")
+      .set({
+        expires_at: expiresAt.toISOString(),
+        renewed_at: now.toISOString(),
+        revoked_at: null,
+      })
+      .where("id", "=", id)
+      .where("deleted_at", "is", null)
+      .execute(),
   );
 }
 
@@ -212,33 +234,43 @@ export async function extendGuestPass(id: string, expiresAt: Date, now: Date) {
  */
 export async function replaceGuestCode(id: string, codeHash: string) {
   await attempt("Could not replace the Guest code", () =>
-    sql().begin(async (tx) => {
-      await tx`
-        update access.guest_passes set code_hash = ${codeHash}
-        where id = ${id}::uuid and deleted_at is null`;
-      await tx`
-        delete from access.guest_sessions where guest_pass_id = ${id}::uuid`;
-    }),
+    database()
+      .transaction()
+      .execute(async (trx) => {
+        await trx
+          .updateTable("access.guest_passes")
+          .set({ code_hash: codeHash })
+          .where("id", "=", id)
+          .where("deleted_at", "is", null)
+          .execute();
+        await trx
+          .deleteFrom("access.guest_sessions")
+          .where("guest_pass_id", "=", id)
+          .execute();
+      }),
   );
 }
 
 /** Marks a pass deleted. It and its Guests' data are purged 30 days later. */
 export async function markGuestPassDeleted(id: string) {
-  await attempt(
-    "Could not delete the Guest pass",
-    () => sql()`
-      update access.guest_passes set deleted_at = now()
-      where id = ${id}::uuid and deleted_at is null`,
+  await attempt("Could not delete the Guest pass", () =>
+    database()
+      .updateTable("access.guest_passes")
+      .set({ deleted_at: sql<string>`now()` })
+      .where("id", "=", id)
+      .where("deleted_at", "is", null)
+      .execute(),
   );
 }
 
 /** Takes a deleted pass back before it is purged, as it was when deleted. */
 export async function restoreGuestPass(id: string) {
-  await attempt(
-    "Could not restore the Guest pass",
-    () => sql()`
-      update access.guest_passes set deleted_at = null
-      where id = ${id}::uuid`,
+  await attempt("Could not restore the Guest pass", () =>
+    database()
+      .updateTable("access.guest_passes")
+      .set({ deleted_at: null })
+      .where("id", "=", id)
+      .execute(),
   );
 }
 
@@ -257,14 +289,15 @@ export async function takeAttempt(
 ): Promise<number | null> {
   let rows: { id: number | null }[];
   try {
-    rows = await sql()<{ id: number | null }[]>`
+    // `access.take_attempt` returns bigint (read as a number), null on a refusal.
+    ({ rows } = await sql<{ id: number | null }>`
       select access.take_attempt(
         p_visitor_hash => ${visitorHash}::text,
         p_kind => ${kind}::text,
         p_window_minutes => ${LIMITS.attemptWindowMinutes}::integer,
         p_max_failed => ${LIMITS.failedAttempts}::integer,
         p_global_max_failed => ${kind === "code" ? LIMITS.globalFailedCodeAttempts : null}::integer
-      ) as id`;
+      ) as id`.execute(database()));
   } catch (error) {
     if (pgCode(error) === UNDEFINED_FUNCTION) {
       // The migration that adds it is not applied yet: count, then insert.
@@ -282,12 +315,12 @@ export async function takeAttempt(
 }
 
 async function insertFailedAttempt(visitorHash: string, kind: AttemptKind) {
-  const [row] = await attempt(
-    "Could not record the attempt",
-    () => sql()<{ id: number }[]>`
-      insert into access.attempts (visitor_hash, kind, succeeded)
-      values (${visitorHash}, ${kind}, false)
-      returning id`,
+  const row = await attempt("Could not record the attempt", () =>
+    database()
+      .insertInto("access.attempts")
+      .values({ visitor_hash: visitorHash, kind, succeeded: false })
+      .returning("id")
+      .executeTakeFirst(),
   );
   if (!row) throw new Error("Could not record the attempt: no row");
   return Number(row.id);
@@ -295,10 +328,12 @@ async function insertFailedAttempt(visitorHash: string, kind: AttemptKind) {
 
 /** The try worked: it no longer counts against anyone. */
 export async function settleAttempt(id: number) {
-  await attempt(
-    "Could not record the attempt",
-    () => sql()`
-      update access.attempts set succeeded = true where id = ${id}`,
+  await attempt("Could not record the attempt", () =>
+    database()
+      .updateTable("access.attempts")
+      .set({ succeeded: true })
+      .where("id", "=", id)
+      .execute(),
   );
 }
 
@@ -308,7 +343,10 @@ export async function settleAttempt(id: number) {
  */
 export async function releaseAttempt(id: number) {
   try {
-    await sql()`delete from access.attempts where id = ${id}`;
+    await database()
+      .deleteFrom("access.attempts")
+      .where("id", "=", id)
+      .execute();
   } catch (error) {
     console.error("[access] could not release an attempt", error);
   }
@@ -316,10 +354,11 @@ export async function releaseAttempt(id: number) {
 
 /** Ends this anonymous user's Guest session, so its device is free again. */
 export async function endGuestSession(userId: string) {
-  await attempt(
-    "Could not end the Guest session",
-    () => sql()`
-      delete from access.guest_sessions where user_id = ${userId}::uuid`,
+  await attempt("Could not end the Guest session", () =>
+    database()
+      .deleteFrom("access.guest_sessions")
+      .where("user_id", "=", userId)
+      .execute(),
   );
 }
 
@@ -328,16 +367,22 @@ async function tooManyAttempts(visitorHash: string, kind: AttemptKind) {
   const since = new Date(
     Date.now() - LIMITS.attemptWindowMinutes * 60_000,
   ).toISOString();
-  const db = sql();
-  const [counts] = await attempt(
-    "Could not count attempts",
-    () => db<{ mine: number; everyone: number }[]>`
-      select
-        count(*) filter (where visitor_hash = ${visitorHash})::int as mine,
-        count(*)::int as everyone
-      from access.attempts
-      where kind = ${kind} and succeeded = false
-        and created_at >= ${since}::timestamptz`,
+  const counts = await attempt("Could not count attempts", () =>
+    database()
+      .selectFrom("access.attempts")
+      .select((eb) => [
+        eb
+          .cast<number>(
+            eb.fn.countAll().filterWhere("visitor_hash", "=", visitorHash),
+            "integer",
+          )
+          .as("mine"),
+        eb.cast<number>(eb.fn.countAll(), "integer").as("everyone"),
+      ])
+      .where("kind", "=", kind)
+      .where("succeeded", "=", false)
+      .where("created_at", ">=", since)
+      .executeTakeFirst(),
   );
   if ((counts?.mine ?? 0) >= LIMITS.failedAttempts) return true;
   if (kind !== "code") return false;

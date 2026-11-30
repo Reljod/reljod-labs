@@ -27,6 +27,7 @@ import type {
   Files,
 } from "../ports";
 import type { BuildRow, ClientRow } from "../repository";
+import { epochMs } from "../time";
 import { canChange, canView } from "./scope";
 
 export type BuildPorts = {
@@ -105,7 +106,7 @@ export function createBuildService(ports: BuildPorts): BuildService {
     if (
       running.status === "queued" &&
       !running.workflow_run_id &&
-      ports.now() - running.created_at.getTime() > START_GRACE_MS
+      ports.now() - epochMs(running.created_at) > START_GRACE_MS
     ) {
       // Its browser never started it (an upload failed, the tab closed).
       await builds.update(running.id, {

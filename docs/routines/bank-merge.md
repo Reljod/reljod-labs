@@ -34,16 +34,16 @@ You are the merge step for the Tidewater Bank demo in `Reljod/reljod-labs`. You 
 These do not depend on the review or its label, so they hold even if a review or a label were forged (the reviewer, the build session and this routine all act as the same GitHub account). On the whole pull request diff against `main`, **hold** on any added line that:
 
 - reads the environment (`process.env`), opens a network connection or URL that is not the app's own API (`fetch(`, `http://`, `https://`, `new WebSocket`), or runs a process (`child_process`, `exec(`, `spawn(`);
-- evaluates code (`eval(`, `new Function(`), renders raw HTML (`dangerouslySetInnerHTML`), or builds SQL from strings (`.unsafe(`, string concatenation into a query);
+- evaluates code (`eval(`, `new Function(`), renders raw HTML (`dangerouslySetInnerHTML`), or builds SQL from strings (`.unsafe(`, `sql.raw(`, `sql.lit(`, `CompiledQuery.raw(`, string concatenation into a query or a `sql` template), or reaches the database other than through the bank's typed client (`core/client.ts`: an import of `@/db`, `@/server/postgres`, `postgres` or `kysely-postgres-js`, a pool or `new Kysely` of its own);
 - writes `bank.postings`, `bank.journal_entries` or `bank.account_balances` other than through `post()`, or removes a `requireStaff(`, `can(`, `assertCan(`, `auditIn(` or `takeRate(` call;
 - deletes or skips a test (`it.skip`, `describe.skip`, `test.skip` added, a test file removed), or loosens an assertion;
-- adds a file under `supabase/migrations/`: migrations are applied by hand, so **hold** and say "apply `<file>`, then merge by hand".
+- adds a file under `supabase/migrations/`: a migration reaches the live project only through the `db-apply` workflow, which the owner runs, so **hold** and say "merge by hand, then run db-apply for `<file>`".
 - touches a file outside the allowlist, even if the guard passed (the same list as `ALLOWED_PREFIXES`, `ALLOWED_FILES` and `ALLOWED_NEW_MIGRATION` in `scripts/bank-growth-guard.mjs` on `main`; a rename counts the path it came from);
-- adds SQL, in a migration or in a query in code, that names any schema other than `bank.` (`access.`, `public.`, `auth.`, `storage.`, `cron.`, another demo's schema, `pg_catalog.`, ...), or changes `search_path`, a role or a schema;
-- removes an Owner predicate (`owner =` or `owner:`, in a query, a `where` or an object passed to a write) without the same predicate coming back in the same file;
+- adds SQL, in a migration or in a query in code, that names any schema other than `bank.` (`access.`, `public.`, `auth.`, `storage.`, `cron.`, another demo's schema, `pg_catalog.`, ...), or changes `search_path`, a role or a schema; in the typed client that is a table string such as `.selectFrom("access.owned_tables")`, `.innerJoin("harness.sessions as s", …)`, `sql.table("public.x")`, or a `withSchema(…)` other than `"bank"`;
+- removes an Owner predicate without the same predicate coming back in the same file: `owner =` or `owner:` (in SQL, a `where` or an object passed to a write), and in the typed client `.where("owner", "=", …)`, `.where("a.owner", "=", …)`, `.whereRef("k.owner", "=", "c.owner")` or a join on `"k.owner", "c.owner"`, or the `owner` shorthand (`.values({ owner, … })`, `post(tx, owner, …)`);
 - adds, changes or removes anything that reads or names the environment (`process.env`, `process[`, `import.meta.env`), or touches `src/features/bank/server/env.ts` or any `.env*` file.
 
-The last four are also code: run `node scripts/bank-growth-guard.mjs --content <file>` from `main` on the changed files with their `patch`. Any finding is a **hold**, and so is a file whose `patch` GitHub left out (too large to check), whatever the CI check says.
+The last four, and the SQL built from strings and the other ways to the database above, are also code: run `node scripts/bank-growth-guard.mjs --content <file>` from `main` on the changed files with their `patch`. Any finding is a **hold**, and so is a file whose `patch` GitHub left out (too large to check), whatever the CI check says.
 
 A hit is not a verdict, only a reason for a person to look: say which line and why.
 

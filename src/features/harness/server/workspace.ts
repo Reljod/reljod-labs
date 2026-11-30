@@ -1,7 +1,7 @@
 import "server-only";
+import { database, sql } from "@/db";
 import type { Owner } from "@/features/access/domain/owner";
 import { SEED_STAFF } from "../domain/staff";
-import { sql } from "./db";
 import { seedKnowledge } from "./seed/knowledge";
 import { seedRecords } from "./seed/records";
 
@@ -34,38 +34,59 @@ export function forgetWorkspace(owner: Owner) {
  */
 export async function ensureWorkspace(owner: Owner): Promise<boolean> {
   if (seeded.has(owner)) return false;
-  const [existing] = await sql()<{ seed_version: number }[]>`
-    select seed_version from harness.workspaces where owner = ${owner}`;
+  const existing = await database()
+    .selectFrom("harness.workspaces")
+    .select("seed_version")
+    .where("owner", "=", owner)
+    .executeTakeFirst();
   if (existing && existing.seed_version >= SEED_VERSION) {
     seeded.add(owner);
     return false;
   }
 
-  const ran = await sql().begin(async (tx) => {
-    await tx`
-      insert into harness.workspaces (owner) values (${owner})
-      on conflict (owner) do nothing`;
-    const [row] = await tx<{ seed_version: number }[]>`
-      select seed_version from harness.workspaces
-      where owner = ${owner} for update`;
-    const from = row?.seed_version ?? 0;
-    if (from >= SEED_VERSION) return false;
+  const ran = await database()
+    .transaction()
+    .execute(async (tx) => {
+      await tx
+        .insertInto("harness.workspaces")
+        .values({ owner })
+        .onConflict((oc) => oc.column("owner").doNothing())
+        .execute();
+      const row = await tx
+        .selectFrom("harness.workspaces")
+        .select("seed_version")
+        .where("owner", "=", owner)
+        .forUpdate()
+        .executeTakeFirst();
+      const from = row?.seed_version ?? 0;
+      if (from >= SEED_VERSION) return false;
 
-    for (const member of SEED_STAFF) {
-      await tx`
-        insert into harness.staff (owner, key, name, title, role, initials)
-        values (${owner}, ${member.key}, ${member.name}, ${member.title},
-                ${member.role}, ${member.initials})
-        on conflict (owner, key) do nothing`;
-    }
-    await seedRecords(tx, owner);
-    await seedKnowledge(tx, owner);
-    await tx`
-      update harness.workspaces
-      set seed_version = ${SEED_VERSION}, seeded_at = coalesce(seeded_at, now())
-      where owner = ${owner}`;
-    return true;
-  });
+      for (const member of SEED_STAFF) {
+        await tx
+          .insertInto("harness.staff")
+          .values({
+            owner,
+            key: member.key,
+            name: member.name,
+            title: member.title,
+            role: member.role,
+            initials: member.initials,
+          })
+          .onConflict((oc) => oc.columns(["owner", "key"]).doNothing())
+          .execute();
+      }
+      await seedRecords(tx, owner);
+      await seedKnowledge(tx, owner);
+      await tx
+        .updateTable("harness.workspaces")
+        .set((eb) => ({
+          seed_version: SEED_VERSION,
+          seeded_at: eb.fn.coalesce("seeded_at", sql<string>`now()`),
+        }))
+        .where("owner", "=", owner)
+        .execute();
+      return true;
+    });
   seeded.add(owner);
   return ran;
 }

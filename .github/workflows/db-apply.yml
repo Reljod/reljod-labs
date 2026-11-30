@@ -1,0 +1,75 @@
+name: db-apply
+
+# The one way the live Supabase schema changes (docs/engineering/database.md).
+# Run by hand from the Actions tab on main; the `supabase-live` environment
+# holds LIVE_DATABASE_URL and makes the run wait for the owner's approval.
+#
+# - status:   the live history, and whether live matches the files.
+# - apply:    applies every merged migration not yet applied, with Atlas
+#             (advisory lock, a transaction per file, history with hashes).
+#             Refuses when live has drifted; proves it is in sync afterwards.
+#             Run it with dry_run first to read the SQL it will send.
+# - baseline: once, after the 2026-11-28 reset: records the baseline as
+#             applied, after proving live is exactly the baseline file.
+#
+# There is no revert action: undo a change with a new migration.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: What to do
+        type: choice
+        options: [status, apply, baseline]
+        default: status
+      dry_run:
+        description: Print the SQL without running it (apply, baseline)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-apply
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Required reviewer: the owner. Deployment branches: main only.
+    environment: supabase-live
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::db-apply runs only on main: the live schema follows merged migrations."
+          exit 1
+      - name: Stop early when LIVE_DATABASE_URL is missing
+        env:
+          LIVE_DATABASE_URL: ${{ secrets.LIVE_DATABASE_URL }}
+        run: |
+          if [ -z "$LIVE_DATABASE_URL" ]; then
+            echo "::error::Set LIVE_DATABASE_URL (the session pooler URL, port 5432) on the supabase-live environment."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Pull the pinned images
+        run: |
+          docker pull -q supabase/postgres:17.11.0.018
+          docker pull -q arigaio/atlas:1.4.1-alpine
+          docker pull -q postgres:17
+      - name: Migration rules
+        run: node scripts/db/check.mjs
+      - name: ${{ inputs.action }}${{ inputs.dry_run && inputs.action != 'status' && ' (dry run)' || '' }}
+        env:
+          LIVE_DATABASE_URL: ${{ secrets.LIVE_DATABASE_URL }}
+          ACTION: ${{ inputs.action }}
+          DRY_RUN: ${{ inputs.dry_run && inputs.action != 'status' && '--dry-run' || '' }}
+        run: node scripts/db/live.mjs "$ACTION" $DRY_RUN

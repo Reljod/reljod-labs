@@ -3,6 +3,7 @@ import { createMCPClient } from "@ai-sdk/mcp";
 import { isStepCount, streamText, type ToolSet, tool } from "ai";
 import { z } from "zod";
 import { auditIn } from "../core/audit";
+import { bankToday } from "../core/client";
 import { listConfirmations } from "../core/reads";
 import { BANK_MCP_PATH } from "../domain/api";
 import {
@@ -14,12 +15,11 @@ import {
   toolOk,
   toolSummary,
 } from "../domain/chat";
-import type { BankDate } from "../domain/dates";
 import { LIMITS } from "../domain/limits";
 import { ROLE_LABEL } from "../domain/staff";
 import type { CustomerDetail, CustomerSummary } from "../domain/views";
 import { SKILLS, skillById } from "../skills";
-import { sql } from "./db";
+import { bankDb } from "./database";
 import { env } from "./env";
 import { addUsage, gateway, usageOf, visibleThinking } from "./llm";
 import { mcpHandler } from "./mcp";
@@ -169,7 +169,7 @@ async function* liveTurn(
   const actor = actorOf(context, "chat", turn.session.id);
   const sessionId = turn.session.id;
   const model = env.chatModel();
-  const db = sql();
+  const db = bankDb();
 
   const opening = mcpClient(turn, tokens);
   let mcp: Awaited<typeof opening>;
@@ -182,7 +182,7 @@ async function* liveTurn(
         customers: CustomerSummary[];
       }>,
       listConfirmations(db, owner, { sessionId }),
-      db<{ today: BankDate }[]>`select bank.today(${owner}) as today`,
+      db.selectNoFrom(bankToday(owner).as("today")).executeTakeFirst(),
     ]);
     mcp = client;
     mcpTools = (await client.tools()) as unknown as ToolSet;
@@ -192,7 +192,7 @@ async function* liveTurn(
     brief = {
       staffName: staff.name,
       staffRole: ROLE_LABEL[staff.role],
-      bankDate: clock[0]?.today ?? "",
+      bankDate: clock?.today ?? "",
       customers: customers.customers.map(({ id, name, number, kycStatus }) => ({
         id,
         name,

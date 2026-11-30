@@ -1,4 +1,6 @@
 import "server-only";
+import { type Database, database, jsonb, type Row } from "@/db";
+import type { Json } from "@/db/types.generated";
 import {
   type ActorKind,
   type AuditAction,
@@ -7,81 +9,65 @@ import {
   isAuditAction,
   redactDetail,
 } from "../domain/audit";
-import { type Db, isUuid, jsonb, sql } from "./db";
+import { isUuid } from "../domain/ids";
 import type { AuditLog, AuditRepository, OwnedAuditInput } from "./ports";
+import { iso } from "./time";
 
 export type { OwnedAuditInput };
 
-type AuditRow = {
-  id: number;
-  session_id: string | null;
-  run_id: string | null;
-  actor_kind: ActorKind;
-  staff_id: string | null;
-  actor_label: string;
-  action: AuditAction;
-  target_kind: string | null;
-  target_id: string | null;
-  summary: string;
-  detail: Record<string, unknown>;
-  model: string | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  cost_usd: string | null;
-  created_at: Date;
+type AuditRow = Omit<Row<"harness.audit_events">, "owner"> & {
   session_title?: string | null;
 };
 
+// `actor_kind`, `action` and `detail` are written only by `insert` below, which checks them.
 const eventOf = (row: AuditRow): AuditEvent => ({
   id: row.id,
   sessionId: row.session_id,
   sessionTitle: row.session_title ?? null,
   runId: row.run_id,
-  actorKind: row.actor_kind,
+  actorKind: row.actor_kind as ActorKind,
   staffId: row.staff_id,
   actorLabel: row.actor_label,
-  action: row.action,
+  action: row.action as AuditAction,
   targetKind: row.target_kind,
   targetId: row.target_id,
   summary: row.summary,
-  detail: row.detail ?? {},
+  detail: (row.detail ?? {}) as Record<string, unknown>,
   model: row.model,
   inputTokens: row.input_tokens,
   outputTokens: row.output_tokens,
   costUsd: row.cost_usd === null ? null : Number(row.cost_usd),
-  createdAt: row.created_at.toISOString(),
+  createdAt: iso(row.created_at),
 });
 
 const SUMMARY_CHARS = 300;
 
-async function insert(db: Db, input: OwnedAuditInput): Promise<number> {
+async function insert(db: Database, input: OwnedAuditInput): Promise<number> {
   if (!isAuditAction(input.action)) {
     throw new Error(`Unknown Audit action "${String(input.action)}"`);
   }
   const usage = input.usage ?? null;
-  const [row] = await db<{ id: number }[]>`
-    insert into harness.audit_events (
-      owner, session_id, run_id, actor_kind, staff_id, actor_label, action,
-      target_kind, target_id, summary, detail,
-      model, input_tokens, output_tokens, cost_usd
-    ) values (
-      ${input.owner},
-      ${isUuid(input.sessionId) ? input.sessionId : null},
-      ${isUuid(input.runId) ? input.runId : null},
-      ${input.actor.kind},
-      ${input.actor.kind === "staff" ? input.actor.staff.id : null},
-      ${actorLabel(input.actor)},
-      ${input.action},
-      ${input.target?.kind ?? null},
-      ${input.target?.id ?? null},
-      ${input.summary.slice(0, SUMMARY_CHARS)},
-      ${jsonb(db, redactDetail(input.detail))},
-      ${usage?.model ?? null},
-      ${usage ? Math.round(usage.inputTokens) : null},
-      ${usage ? Math.round(usage.outputTokens) : null},
-      ${usage?.costUsd ?? null}
-    )
-    returning id`;
+  const row = await db
+    .insertInto("harness.audit_events")
+    .values({
+      owner: input.owner,
+      session_id: isUuid(input.sessionId) ? input.sessionId : null,
+      run_id: isUuid(input.runId) ? input.runId : null,
+      actor_kind: input.actor.kind,
+      staff_id: input.actor.kind === "staff" ? input.actor.staff.id : null,
+      actor_label: actorLabel(input.actor),
+      action: input.action,
+      target_kind: input.target?.kind ?? null,
+      target_id: input.target?.id ?? null,
+      summary: input.summary.slice(0, SUMMARY_CHARS),
+      detail: jsonb(redactDetail(input.detail) as Json),
+      model: usage?.model ?? null,
+      input_tokens: usage ? Math.round(usage.inputTokens) : null,
+      output_tokens: usage ? Math.round(usage.outputTokens) : null,
+      cost_usd: usage?.costUsd ?? null,
+    })
+    .returning("id")
+    .executeTakeFirst();
   if (!row) throw new Error("Audit event was not written");
   return row.id;
 }
@@ -106,7 +92,7 @@ async function insert(db: Db, input: OwnedAuditInput): Promise<number> {
  */
 export async function audit(input: OwnedAuditInput): Promise<number | null> {
   try {
-    return await insert(sql(), input);
+    return await insert(database(), input);
   } catch (error) {
     if (process.env.NODE_ENV !== "production") throw error;
     console.error("[harness] audit failed", input.action, error);
@@ -118,7 +104,10 @@ export async function audit(input: OwnedAuditInput): Promise<number | null> {
  * Writes one Audit event inside the caller's transaction. Always throws on
  * failure, so the write it records is rolled back with it.
  */
-export async function auditIn(tx: Db, input: OwnedAuditInput): Promise<number> {
+export async function auditIn(
+  tx: Database,
+  input: OwnedAuditInput,
+): Promise<number> {
   return insert(tx, input);
 }
 
@@ -138,43 +127,56 @@ export async function auditMany(
  * sent. `nextBefore` is null at the end of the trail.
  */
 const page: AuditRepository["page"] = async (filter) => {
-  const db = sql();
   if (filter.sessionId && !isUuid(filter.sessionId)) {
     return { events: [], nextBefore: null };
   }
   const whole = filter.scope === "workspace";
   const { limit, before } = filter;
-  const rows = await db<AuditRow[]>`
-    select e.id, e.session_id, e.run_id, e.actor_kind, e.staff_id,
-           e.actor_label, e.action, e.target_kind, e.target_id, e.summary,
-           e.detail, e.model, e.input_tokens, e.output_tokens, e.cost_usd,
-           e.created_at, ss.title as session_title
-    from harness.audit_events e
-    left join harness.sessions ss
-      on ss.id = e.session_id and ss.owner = e.owner
-    where e.owner = ${filter.owner}
-      ${
-        whole
-          ? db``
-          : db`and e.session_id in (
-              select s.id from harness.sessions s
-              where s.owner = ${filter.owner} and s.staff_id = ${filter.staffId}
-            )`
-      }
-      ${
-        whole && filter.mine
-          ? db`and e.session_id in (
-              select s.id from harness.sessions s
-              where s.owner = ${filter.owner} and s.staff_id = ${filter.staffId}
-            )`
-          : db``
-      }
-      ${filter.sessionId ? db`and e.session_id = ${filter.sessionId}` : db``}
-      ${filter.actorKind ? db`and e.actor_kind = ${filter.actorKind}` : db``}
-      ${filter.action ? db`and e.action = ${filter.action}` : db``}
-      ${before !== null ? db`and e.id < ${before}` : db``}
-    order by e.id desc
-    limit ${limit + 1}`;
+  const ownSessions = database()
+    .selectFrom("harness.sessions as s")
+    .select("s.id")
+    .where("s.owner", "=", filter.owner)
+    .where("s.staff_id", "=", filter.staffId);
+  let query = database()
+    .selectFrom("harness.audit_events as e")
+    .leftJoin("harness.sessions as ss", (join) =>
+      join
+        .onRef("ss.id", "=", "e.session_id")
+        .onRef("ss.owner", "=", "e.owner"),
+    )
+    .select([
+      "e.id",
+      "e.session_id",
+      "e.run_id",
+      "e.actor_kind",
+      "e.staff_id",
+      "e.actor_label",
+      "e.action",
+      "e.target_kind",
+      "e.target_id",
+      "e.summary",
+      "e.detail",
+      "e.model",
+      "e.input_tokens",
+      "e.output_tokens",
+      "e.cost_usd",
+      "e.created_at",
+      "ss.title as session_title",
+    ])
+    .where("e.owner", "=", filter.owner);
+  if (!whole) query = query.where("e.session_id", "in", ownSessions);
+  if (whole && filter.mine)
+    query = query.where("e.session_id", "in", ownSessions);
+  if (filter.sessionId)
+    query = query.where("e.session_id", "=", filter.sessionId);
+  if (filter.actorKind)
+    query = query.where("e.actor_kind", "=", filter.actorKind);
+  if (filter.action) query = query.where("e.action", "=", filter.action);
+  if (before !== null) query = query.where("e.id", "<", before);
+  const rows = await query
+    .orderBy("e.id", "desc")
+    .limit(limit + 1)
+    .execute();
   const shown = rows.slice(0, limit);
   return {
     events: shown.map(eventOf),
@@ -193,7 +195,7 @@ export const auditRepository: AuditRepository = { page };
 export async function auditStrict(
   input: Parameters<typeof audit>[0],
 ): Promise<void> {
-  await insert(sql(), input);
+  await insert(database(), input);
 }
 
 /** The Audit trail as the services write it. */

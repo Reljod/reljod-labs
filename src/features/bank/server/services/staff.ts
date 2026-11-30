@@ -2,7 +2,7 @@ import type { Owner } from "@/features/access/domain/owner";
 import type { Access } from "@/features/access/server/gate";
 import type { Visitor } from "@/platform/request/visitor";
 import type { Actor } from "../../core/actor";
-import { isUuid } from "../../core/db";
+import { isUuid } from "../../core/client";
 import { ForbiddenError, NotFoundError } from "../../core/errors";
 import type { McpTokenResponse } from "../../domain/api";
 import type { Via } from "../../domain/commands";

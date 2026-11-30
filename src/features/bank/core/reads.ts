@@ -5,9 +5,12 @@ import { ruleDef } from "../domain/rules";
 import { containsPattern } from "../domain/search";
 import type {
   AccountDetail,
+  AccountKind,
+  AccountStatus,
   AccountView,
   AlertView,
   ApprovalView,
+  AuditEventView,
   AuditPage,
   CardAuthView,
   CardView,
@@ -16,25 +19,29 @@ import type {
   CustomerSummary,
   DisputeView,
   HoldView,
+  InstalmentView,
   LedgerEntryView,
   LoanDetail,
+  LoanStatus,
   LoanView,
   NotificationView,
   OperationsView,
   OverviewView,
   PayeeView,
+  PaymentStatus,
   PaymentView,
   RuleHistoryView,
   RulesView,
   SpendingSummary,
   StandingOrderView,
+  StatementBody,
   StatementSummary,
   StatementView,
   TransactionView,
   TrialBalanceView,
   WorkflowRunView,
 } from "../domain/views";
-import type { Db } from "./db";
+import { bankNow, bankToday, type Db, sql } from "./client";
 import { NotFoundError } from "./errors";
 import { loadRulebook, ruleHistory } from "./rulebook";
 
@@ -44,31 +51,63 @@ import { loadRulebook, ruleHistory } from "./rulebook";
  * through `runRead` in engine.ts.
  */
 
-const accountColumns = (db: Db) => db`
-  a.id, a.customer_id, c.name as customer_name, a.number, a.kind, a.name,
-  a.status,
-  case when a.normal_side = 'C' then b.credits - b.debits else b.debits - b.credits end as balance,
-  b.held,
-  case when a.kind in ('current', 'savings')
-       then b.credits - b.debits - b.held + a.overdraft_limit
-       else 0 end as available,
-  a.overdraft_limit, a.rate_bps, a.interest_accrued, a.term_months,
-  a.matures_on, a.opened_on, a.closed_on`;
+const count = sql<number>`count(*)::int`;
 
-const accountFrom = (db: Db) => db`
-  bank.accounts a
-  join bank.account_balances b on b.account_id = a.id
-  left join bank.customers c on c.id = a.customer_id`;
+/** Every account with its balance and its customer's name, as `AccountView`. */
+const accounts = (db: Db) =>
+  db
+    .selectFrom("bank.accounts as a")
+    .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+    .leftJoin("bank.customers as c", "c.id", "a.customerId")
+    .select((eb) => [
+      "a.id",
+      "a.customerId",
+      "c.name as customerName",
+      "a.number",
+      "a.kind",
+      "a.name",
+      "a.status",
+      eb
+        .case()
+        .when("a.normalSide", "=", "C")
+        .then(eb("b.credits", "-", eb.ref("b.debits")))
+        .else(eb("b.debits", "-", eb.ref("b.credits")))
+        .end()
+        .$notNull()
+        .as("balance"),
+      "b.held",
+      eb
+        .case()
+        .when("a.kind", "in", ["current", "savings"])
+        .then(
+          sql<number>`${eb.ref("b.credits")} - ${eb.ref("b.debits")} - ${eb.ref("b.held")} + ${eb.ref("a.overdraftLimit")}`,
+        )
+        .else(eb.lit(0))
+        .end()
+        .$notNull()
+        .as("available"),
+      "a.overdraftLimit",
+      "a.rateBps",
+      "a.interestAccrued",
+      "a.termMonths",
+      "a.maturesOn",
+      "a.openedOn",
+      "a.closedOn",
+    ])
+    .$narrowType<{ kind: AccountKind; status: AccountStatus }>();
 
 export async function accountsOf(
   db: Db,
   owner: Owner,
   customerId: string,
 ): Promise<AccountView[]> {
-  return db<AccountView[]>`
-    select ${accountColumns(db)} from ${accountFrom(db)}
-    where a.owner = ${owner} and a.customer_id = ${customerId} and a.kind <> 'loan'
-    order by a.opened_on, a.number`;
+  return accounts(db)
+    .where("a.owner", "=", owner)
+    .where("a.customerId", "=", customerId)
+    .where("a.kind", "<>", "loan")
+    .orderBy("a.openedOn")
+    .orderBy("a.number")
+    .execute();
 }
 
 export async function accountById(
@@ -76,9 +115,10 @@ export async function accountById(
   owner: Owner,
   accountId: string,
 ): Promise<AccountView> {
-  const [account] = await db<AccountView[]>`
-    select ${accountColumns(db)} from ${accountFrom(db)}
-    where a.owner = ${owner} and a.id = ${accountId}`;
+  const account = await accounts(db)
+    .where("a.owner", "=", owner)
+    .where("a.id", "=", accountId)
+    .executeTakeFirst();
   if (!account) throw new NotFoundError("That account is not in this bank.");
   return account;
 }
@@ -88,48 +128,155 @@ export async function accountByNumber(
   owner: Owner,
   number: string,
 ): Promise<AccountView | null> {
-  const [account] = await db<AccountView[]>`
-    select ${accountColumns(db)} from ${accountFrom(db)}
-    where a.owner = ${owner} and a.number = ${number}`;
+  const account = await accounts(db)
+    .where("a.owner", "=", owner)
+    .where("a.number", "=", number)
+    .executeTakeFirst();
   return account ?? null;
 }
 
-const customerColumns = (db: Db) => db`
-  c.id, c.number, c.name, c.email, c.occupation, c.kyc_status, c.risk,
-  c.is_seed, c.created_at,
-  (select count(*)::int from bank.accounts a
-    where a.customer_id = c.id and a.kind <> 'loan' and a.status <> 'closed') as accounts,
-  coalesce((select sum(b.credits - b.debits)::bigint
-    from bank.accounts a join bank.account_balances b on b.account_id = a.id
-    where a.customer_id = c.id and a.kind in ('current', 'savings', 'term')), 0) as deposits`;
+/** Customers with their open accounts and deposits, as `CustomerSummary`. */
+const customers = (db: Db) =>
+  db
+    .selectFrom("bank.customers as c")
+    .select((eb) => [
+      "c.id",
+      "c.number",
+      "c.name",
+      "c.email",
+      "c.occupation",
+      "c.kycStatus",
+      "c.risk",
+      "c.isSeed",
+      "c.createdAt",
+      eb
+        .selectFrom("bank.accounts as a")
+        .select(count.as("count"))
+        .whereRef("a.customerId", "=", "c.id")
+        .where("a.kind", "<>", "loan")
+        .where("a.status", "<>", "closed")
+        .$asScalar()
+        .$notNull()
+        .as("accounts"),
+      sql<number>`coalesce(${eb
+        .selectFrom("bank.accounts as a")
+        .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+        .select((sub) =>
+          sql<number>`sum(${sub.ref("b.credits")} - ${sub.ref("b.debits")})::bigint`.as(
+            "sum",
+          ),
+        )
+        .whereRef("a.customerId", "=", "c.id")
+        .where("a.kind", "in", ["current", "savings", "term"])}, 0)`.as(
+        "deposits",
+      ),
+    ])
+    .$narrowType<{
+      kycStatus: CustomerSummary["kycStatus"];
+      risk: CustomerSummary["risk"];
+    }>();
 
 async function overview(db: Db, owner: Owner): Promise<OverviewView> {
-  const [row] = await db<OverviewView[]>`
-    select
-      k.name as bank_name,
-      bank.now(${owner}) as bank_now,
-      bank.today(${owner}) as bank_date,
-      k.eod_through,
-      (k.clock_offset_seconds / 86400)::int as days_ahead,
-      (select count(*)::int from bank.customers where owner = ${owner}) as customers,
-      (select count(*)::int from bank.accounts
-        where owner = ${owner} and kind in ('current', 'savings', 'term') and status <> 'closed') as accounts,
-      coalesce((select sum(b.credits - b.debits)::bigint from bank.accounts a
-        join bank.account_balances b on b.account_id = a.id
-        where a.owner = ${owner} and a.kind in ('current', 'savings', 'term')), 0) as deposits,
-      coalesce((select sum(b.debits - b.credits)::bigint from bank.accounts a
-        join bank.account_balances b on b.account_id = a.id
-        where a.owner = ${owner} and a.kind = 'loan'), 0) as loans_outstanding,
-      (select count(*)::int from bank.alerts where owner = ${owner} and status = 'open') as open_alerts,
-      (select count(*)::int from bank.approvals where owner = ${owner} and status = 'pending') as pending_approvals,
-      (select count(*)::int from bank.confirmations
-        where owner = ${owner} and status = 'pending' and expires_at > now()) as pending_confirmations,
-      (select count(*)::int from bank.notifications where owner = ${owner} and read_at is null) as unread_notifications,
-      (select count(*)::int from bank.workflow_runs
-        where owner = ${owner} and status in ('running', 'sleeping', 'waiting')) as active_workflows,
-      (select count(*)::int from bank.outbox
-        where owner = ${owner} and status in ('pending', 'dispatched')) as outbox_depth
-    from bank.banks k where k.owner = ${owner}`;
+  const row = await db
+    .selectFrom("bank.banks as k")
+    .select((eb) => [
+      "k.name as bankName",
+      bankNow(owner).as("bankNow"),
+      bankToday(owner).as("bankDate"),
+      "k.eodThrough",
+      sql<number>`(${eb.ref("k.clockOffsetSeconds")} / 86400)::int`.as(
+        "daysAhead",
+      ),
+      eb
+        .selectFrom("bank.customers")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .$asScalar()
+        .$notNull()
+        .as("customers"),
+      eb
+        .selectFrom("bank.accounts")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("kind", "in", ["current", "savings", "term"])
+        .where("status", "<>", "closed")
+        .$asScalar()
+        .$notNull()
+        .as("accounts"),
+      sql<number>`coalesce(${eb
+        .selectFrom("bank.accounts as a")
+        .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+        .select((sub) =>
+          sql<number>`sum(${sub.ref("b.credits")} - ${sub.ref("b.debits")})::bigint`.as(
+            "sum",
+          ),
+        )
+        .where("a.owner", "=", owner)
+        .where("a.kind", "in", ["current", "savings", "term"])}, 0)`.as(
+        "deposits",
+      ),
+      sql<number>`coalesce(${eb
+        .selectFrom("bank.accounts as a")
+        .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+        .select((sub) =>
+          sql<number>`sum(${sub.ref("b.debits")} - ${sub.ref("b.credits")})::bigint`.as(
+            "sum",
+          ),
+        )
+        .where("a.owner", "=", owner)
+        .where("a.kind", "=", "loan")}, 0)`.as("loansOutstanding"),
+      eb
+        .selectFrom("bank.alerts")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("status", "=", "open")
+        .$asScalar()
+        .$notNull()
+        .as("openAlerts"),
+      eb
+        .selectFrom("bank.approvals")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("status", "=", "pending")
+        .$asScalar()
+        .$notNull()
+        .as("pendingApprovals"),
+      eb
+        .selectFrom("bank.confirmations")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("status", "=", "pending")
+        .where("expiresAt", ">", sql<string>`now()`)
+        .$asScalar()
+        .$notNull()
+        .as("pendingConfirmations"),
+      eb
+        .selectFrom("bank.notifications")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("readAt", "is", null)
+        .$asScalar()
+        .$notNull()
+        .as("unreadNotifications"),
+      eb
+        .selectFrom("bank.workflow_runs")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("status", "in", ["running", "sleeping", "waiting"])
+        .$asScalar()
+        .$notNull()
+        .as("activeWorkflows"),
+      eb
+        .selectFrom("bank.outbox")
+        .select(count.as("count"))
+        .where("owner", "=", owner)
+        .where("status", "in", ["pending", "dispatched"])
+        .$asScalar()
+        .$notNull()
+        .as("outboxDepth"),
+    ])
+    .where("k.owner", "=", owner)
+    .executeTakeFirst();
   if (!row) throw new NotFoundError("This bank has not been opened yet.");
   return row;
 }
@@ -140,34 +287,87 @@ async function listCustomers(
   input: { search?: string },
 ): Promise<{ customers: CustomerSummary[] }> {
   const search = input.search?.trim();
-  const customers = await db<CustomerSummary[]>`
-    select ${customerColumns(db)} from bank.customers c
-    where c.owner = ${owner}
-      ${search ? db`and (c.name ilike ${`%${search.replace(/[%_\\]/g, "")}%`} or c.number = ${search.toUpperCase()})` : db``}
-    order by c.created_at, c.number
-    limit 100`;
-  return { customers };
+  let query = customers(db).where("c.owner", "=", owner);
+  if (search) {
+    query = query.where((eb) =>
+      eb.or([
+        eb("c.name", "ilike", `%${search.replace(/[%_\\]/g, "")}%`),
+        eb("c.number", "=", search.toUpperCase()),
+      ]),
+    );
+  }
+  return {
+    customers: await query
+      .orderBy("c.createdAt")
+      .orderBy("c.number")
+      .limit(100)
+      .execute(),
+  };
 }
 
-const cardColumns = (db: Db) => db`
-  k.id, k.customer_id, k.account_id, a.number as account_number, k.last_four,
-  k.name_on_card, k.expires_on, k.status, k.per_transaction_limit,
-  k.daily_limit, k.online_enabled, k.issued_on`;
+/** Cards with their account's number, as `CardView`. */
+const cards = (db: Db) =>
+  db
+    .selectFrom("bank.cards as k")
+    .innerJoin("bank.accounts as a", "a.id", "k.accountId")
+    .select([
+      "k.id",
+      "k.customerId",
+      "k.accountId",
+      "a.number as accountNumber",
+      "k.lastFour",
+      "k.nameOnCard",
+      "k.expiresOn",
+      "k.status",
+      "k.perTransactionLimit",
+      "k.dailyLimit",
+      "k.onlineEnabled",
+      "k.issuedOn",
+    ])
+    .$narrowType<{ status: CardView["status"] }>();
 
-const loanColumns = (db: Db) => db`
-  l.id, l.customer_id, c.name as customer_name, l.number, l.purpose,
-  l.principal, l.rate_bps, l.term_months, l.monthly_payment, l.status,
-  coalesce((select b.debits - b.credits from bank.account_balances b
-    where b.account_id = l.loan_account_id), 0) as outstanding,
-  l.arrears, l.disburse_account_id, l.applied_on, l.disbursed_on,
-  (select min(i.due_on) from bank.loan_instalments i
-    where i.loan_id = l.id and i.status <> 'paid') as next_due_on`;
-
-const standingOrderColumns = (db: Db) => db`
-  s.id, s.from_account_id, fa.number as from_number,
-  coalesce(ta.number, p.name || ' (' || p.bank_code || ' ' || p.account_number || ')') as "to",
-  s.amount, s.frequency, s.next_run_on, s.ends_on, s.reference, s.status,
-  s.runs, s.last_result`;
+/** Loans with their customer's name, outstanding balance and next due date, as `LoanView`. */
+const loans = (db: Db) =>
+  db
+    .selectFrom("bank.loans as l")
+    .innerJoin("bank.customers as c", "c.id", "l.customerId")
+    .select((eb) => [
+      "l.id",
+      "l.customerId",
+      "c.name as customerName",
+      "l.number",
+      "l.purpose",
+      "l.principal",
+      "l.rateBps",
+      "l.termMonths",
+      "l.monthlyPayment",
+      "l.status",
+      eb.fn
+        .coalesce(
+          eb
+            .selectFrom("bank.account_balances as b")
+            .select((sub) =>
+              sub(sub.ref("b.debits"), "-", sub.ref("b.credits")).as("net"),
+            )
+            .whereRef("b.accountId", "=", "l.loanAccountId")
+            .$asScalar(),
+          eb.lit(0),
+        )
+        .$notNull()
+        .as("outstanding"),
+      "l.arrears",
+      "l.disburseAccountId",
+      "l.appliedOn",
+      "l.disbursedOn",
+      eb
+        .selectFrom("bank.loan_instalments as i")
+        .select((sub) => sub.fn.min("i.dueOn").as("dueOn"))
+        .whereRef("i.loanId", "=", "l.id")
+        .where("i.status", "<>", "paid")
+        .$asScalar()
+        .as("nextDueOn"),
+    ])
+    .$narrowType<{ status: LoanStatus }>();
 
 async function getCustomer(
   db: Db,
@@ -176,40 +376,89 @@ async function getCustomer(
 ): Promise<CustomerDetail> {
   const id = input.customerId;
   // Every part is scoped to the Owner, so they run together; no customer, no answer.
-  const [[customer], accounts, cards, loans, payees, standingOrders] =
+  const [customer, accounts, cardRows, loanRows, payees, standingOrders] =
     await Promise.all([
-      db<CustomerDetail["customer"][]>`
-        select ${customerColumns(db)}, c.phone, c.address, c.date_of_birth,
-               c.monthly_income, c.kyc_note
-        from bank.customers c
-        where c.owner = ${owner} and c.id = ${id}`,
+      customers(db)
+        .select([
+          "c.phone",
+          "c.address",
+          "c.dateOfBirth",
+          "c.monthlyIncome",
+          "c.kycNote",
+        ])
+        .where("c.owner", "=", owner)
+        .where("c.id", "=", id)
+        .executeTakeFirst(),
       accountsOf(db, owner, id),
-      db<CardView[]>`
-        select ${cardColumns(db)} from bank.cards k
-        join bank.accounts a on a.id = k.account_id
-        where k.owner = ${owner} and k.customer_id = ${id}
-        order by k.created_at`,
-      db<LoanView[]>`
-        select ${loanColumns(db)} from bank.loans l
-        join bank.customers c on c.id = l.customer_id
-        where l.owner = ${owner} and l.customer_id = ${id}
-        order by l.created_at desc`,
-      db<PayeeView[]>`
-        select id, customer_id, name, kind, bank_code, account_number, reference,
-               first_paid_on, created_on
-        from bank.payees
-        where owner = ${owner} and customer_id = ${id} and removed_at is null
-        order by created_at`,
-      db<StandingOrderView[]>`
-        select ${standingOrderColumns(db)} from bank.standing_orders s
-        join bank.accounts fa on fa.id = s.from_account_id
-        left join bank.accounts ta on ta.id = s.to_account_id
-        left join bank.payees p on p.id = s.payee_id
-        where s.owner = ${owner} and fa.customer_id = ${id}
-        order by s.status, s.next_run_on`,
+      cards(db)
+        .where("k.owner", "=", owner)
+        .where("k.customerId", "=", id)
+        .orderBy("k.createdAt")
+        .execute(),
+      loans(db)
+        .where("l.owner", "=", owner)
+        .where("l.customerId", "=", id)
+        .orderBy("l.createdAt", "desc")
+        .execute(),
+      db
+        .selectFrom("bank.payees")
+        .select([
+          "id",
+          "customerId",
+          "name",
+          "kind",
+          "bankCode",
+          "accountNumber",
+          "reference",
+          "firstPaidOn",
+          "createdOn",
+        ])
+        .where("owner", "=", owner)
+        .where("customerId", "=", id)
+        .where("removedAt", "is", null)
+        .orderBy("createdAt")
+        .$narrowType<{ kind: PayeeView["kind"] }>()
+        .execute(),
+      db
+        .selectFrom("bank.standing_orders as s")
+        .innerJoin("bank.accounts as fa", "fa.id", "s.fromAccountId")
+        .leftJoin("bank.accounts as ta", "ta.id", "s.toAccountId")
+        .leftJoin("bank.payees as p", "p.id", "s.payeeId")
+        .select((eb) => [
+          "s.id",
+          "s.fromAccountId",
+          "fa.number as fromNumber",
+          sql<string>`coalesce(${eb.ref("ta.number")}, ${eb.ref("p.name")} || ' (' || ${eb.ref("p.bankCode")} || ' ' || ${eb.ref("p.accountNumber")} || ')')`.as(
+            "to",
+          ),
+          "s.amount",
+          "s.frequency",
+          "s.nextRunOn",
+          "s.endsOn",
+          "s.reference",
+          "s.status",
+          "s.runs",
+          "s.lastResult",
+        ])
+        .where("s.owner", "=", owner)
+        .where("fa.customerId", "=", id)
+        .orderBy("s.status")
+        .orderBy("s.nextRunOn")
+        .$narrowType<{
+          frequency: StandingOrderView["frequency"];
+          status: StandingOrderView["status"];
+        }>()
+        .execute(),
     ]);
   if (!customer) throw new NotFoundError("That customer is not in this bank.");
-  return { customer, accounts, cards, loans, payees, standingOrders };
+  return {
+    customer,
+    accounts,
+    cards: cardRows,
+    loans: loanRows,
+    payees,
+    standingOrders,
+  };
 }
 
 export async function transactionsOf(
@@ -223,35 +472,67 @@ export async function transactionsOf(
   },
 ): Promise<TransactionView[]> {
   const limit = input.limit ?? 25;
-  return db<TransactionView[]>`
-    select * from (
-      select p.id, p.entry_id, e.entry_date as date, e.created_at as at,
-             e.kind, e.description,
-             case when p.direction = a.normal_side then 'in' else 'out' end as direction,
-             p.amount,
-             sum(case when p.direction = a.normal_side then p.amount else -p.amount end)
-               over (order by p.id)::bigint as balance_after,
-             exists (select 1 from bank.disputes d
-               where d.entry_id = p.entry_id and d.account_id = p.account_id) as disputed
-      from bank.postings p
-      join bank.journal_entries e on e.id = p.entry_id
-      join bank.accounts a on a.id = p.account_id
-      where p.owner = ${owner} and p.account_id = ${input.accountId}
-    ) t
-    where true
-    ${input.beforeId ? db`and t.id < ${input.beforeId}` : db``}
-    ${
-      // Filtered outside the window, so the running balance stays the account's.
-      input.query
-        ? db`and t.description ilike ${containsPattern(input.query)} escape '\\'`
-        : db``
-    }
-    order by t.id desc
-    limit ${limit}`;
+  const postings = db
+    .selectFrom("bank.postings as p")
+    .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+    .innerJoin("bank.accounts as a", "a.id", "p.accountId")
+    .select((eb) => [
+      "p.id",
+      "p.entryId",
+      "e.entryDate as date",
+      "e.createdAt as at",
+      "e.kind",
+      "e.description",
+      eb
+        .case()
+        .when("p.direction", "=", eb.ref("a.normalSide"))
+        .then(sql<TransactionView["direction"]>`'in'`)
+        .else(sql<TransactionView["direction"]>`'out'`)
+        .end()
+        .$notNull()
+        .as("direction"),
+      "p.amount",
+      sql<number>`sum(case when ${eb.ref("p.direction")} = ${eb.ref("a.normalSide")} then ${eb.ref("p.amount")} else -${eb.ref("p.amount")} end)
+        over (order by ${eb.ref("p.id")})::bigint`.as("balanceAfter"),
+      eb
+        .exists(
+          eb
+            .selectFrom("bank.disputes as d")
+            .select(sql<number>`1`.as("one"))
+            .whereRef("d.entryId", "=", "p.entryId")
+            .whereRef("d.accountId", "=", "p.accountId"),
+        )
+        .as("disputed"),
+    ])
+    .where("p.owner", "=", owner)
+    .where("p.accountId", "=", input.accountId);
+  let query = db.selectFrom(postings.as("t")).selectAll();
+  if (input.beforeId) query = query.where("t.id", "<", input.beforeId);
+  // Filtered outside the window, so the running balance stays the account's.
+  if (input.query) {
+    query = query.where(
+      sql<boolean>`${sql.ref("t.description")} ilike ${containsPattern(input.query)} escape '\\'`,
+    );
+  }
+  return query
+    .orderBy("t.id", "desc")
+    .limit(limit)
+    .$narrowType<{ disputed: boolean }>()
+    .execute();
 }
 
-const holdColumns = (db: Db) => db`
-  h.id, h.account_id, h.amount, h.kind, h.ref, h.status, h.placed_on, h.expires_on`;
+const holdColumns = [
+  "h.id",
+  "h.accountId",
+  "h.amount",
+  "h.kind",
+  "h.ref",
+  "h.status",
+  "h.placedOn",
+  "h.expiresOn",
+] as const;
+
+type HoldWords = { kind: HoldView["kind"]; status: HoldView["status"] };
 
 async function getAccount(
   db: Db,
@@ -260,20 +541,25 @@ async function getAccount(
 ): Promise<AccountDetail> {
   const id = input.accountId;
   // Every part is scoped to the Owner, so they run together; `accountById` refuses another's.
-  const [account, holds, transactions, cards] = await Promise.all([
+  const [account, holds, transactions, cardRows] = await Promise.all([
     accountById(db, owner, id),
-    db<HoldView[]>`
-      select ${holdColumns(db)} from bank.holds h
-      where h.owner = ${owner} and h.account_id = ${id} and h.status = 'active'
-      order by h.created_at desc`,
+    db
+      .selectFrom("bank.holds as h")
+      .select(holdColumns)
+      .where("h.owner", "=", owner)
+      .where("h.accountId", "=", id)
+      .where("h.status", "=", "active")
+      .orderBy("h.createdAt", "desc")
+      .$narrowType<HoldWords>()
+      .execute(),
     transactionsOf(db, owner, { accountId: id }),
-    db<CardView[]>`
-      select ${cardColumns(db)} from bank.cards k
-      join bank.accounts a on a.id = k.account_id
-      where k.owner = ${owner} and k.account_id = ${id}
-      order by k.created_at`,
+    cards(db)
+      .where("k.owner", "=", owner)
+      .where("k.accountId", "=", id)
+      .orderBy("k.createdAt")
+      .execute(),
   ]);
-  return { account, holds, transactions, cards };
+  return { account, holds, transactions, cards: cardRows };
 }
 
 async function spendingSummary(
@@ -282,18 +568,31 @@ async function spendingSummary(
   input: { accountId: string; months?: number },
 ): Promise<SpendingSummary> {
   await accountById(db, owner, input.accountId);
-  const rows = await db<
-    { month: string; kind: string; moneyIn: number; moneyOut: number }[]
-  >`
-    select to_char(e.entry_date, 'YYYY-MM') as month, e.kind,
-           coalesce(sum(p.amount) filter (where p.direction = a.normal_side), 0)::bigint as money_in,
-           coalesce(sum(p.amount) filter (where p.direction <> a.normal_side), 0)::bigint as money_out
-    from bank.postings p
-    join bank.journal_entries e on e.id = p.entry_id
-    join bank.accounts a on a.id = p.account_id
-    where p.owner = ${owner} and p.account_id = ${input.accountId}
-      and e.entry_date > (bank.today(${owner}) - make_interval(months => ${input.months ?? 6}))::date
-    group by 1, 2 order by 1, 2`;
+  const rows = await db
+    .selectFrom("bank.postings as p")
+    .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+    .innerJoin("bank.accounts as a", "a.id", "p.accountId")
+    .select((eb) => [
+      sql<string>`to_char(${eb.ref("e.entryDate")}, 'YYYY-MM')`.as("month"),
+      "e.kind",
+      sql<number>`coalesce(sum(${eb.ref("p.amount")}) filter (where ${eb.ref("p.direction")} = ${eb.ref("a.normalSide")}), 0)::bigint`.as(
+        "moneyIn",
+      ),
+      sql<number>`coalesce(sum(${eb.ref("p.amount")}) filter (where ${eb.ref("p.direction")} <> ${eb.ref("a.normalSide")}), 0)::bigint`.as(
+        "moneyOut",
+      ),
+    ])
+    .where("p.owner", "=", owner)
+    .where("p.accountId", "=", input.accountId)
+    .where(
+      "e.entryDate",
+      ">",
+      sql<string>`(${bankToday(owner)} - make_interval(months => ${input.months ?? 6}))::date`,
+    )
+    .groupBy([sql`1`, sql`2`])
+    .orderBy(sql`1`)
+    .orderBy(sql`2`)
+    .execute();
   const months = new Map<string, SpendingSummary["months"][number]>();
   for (const row of rows) {
     const month = months.get(row.month) ?? {
@@ -311,25 +610,43 @@ async function spendingSummary(
   return { accountId: input.accountId, months: [...months.values()] };
 }
 
-const paymentColumns = (db: Db) => db`
-  p.id, p.kind, p.from_account_id, fa.number as from_number, p.to_account_id,
-  ta.number as to_number, p.counterparty, p.amount, p.fee, p.reference,
-  p.status, p.status_reason, p.submitted_on, p.settles_on, p.settled_on,
-  p.entry_id, p.via, p.created_at`;
-
-const paymentFrom = (db: Db) => db`
-  bank.payments p
-  left join bank.accounts fa on fa.id = p.from_account_id
-  left join bank.accounts ta on ta.id = p.to_account_id`;
+/** Payments with the numbers of the accounts they move between, as `PaymentView`. */
+const payments = (db: Db) =>
+  db
+    .selectFrom("bank.payments as p")
+    .leftJoin("bank.accounts as fa", "fa.id", "p.fromAccountId")
+    .leftJoin("bank.accounts as ta", "ta.id", "p.toAccountId")
+    .select([
+      "p.id",
+      "p.kind",
+      "p.fromAccountId",
+      "fa.number as fromNumber",
+      "p.toAccountId",
+      "ta.number as toNumber",
+      "p.counterparty",
+      "p.amount",
+      "p.fee",
+      "p.reference",
+      "p.status",
+      "p.statusReason",
+      "p.submittedOn",
+      "p.settlesOn",
+      "p.settledOn",
+      "p.entryId",
+      "p.via",
+      "p.createdAt",
+    ])
+    .$narrowType<{ kind: PaymentView["kind"]; status: PaymentStatus }>();
 
 export async function paymentById(
   db: Db,
   owner: Owner,
   paymentId: string,
 ): Promise<PaymentView> {
-  const [payment] = await db<PaymentView[]>`
-    select ${paymentColumns(db)} from ${paymentFrom(db)}
-    where p.owner = ${owner} and p.id = ${paymentId}`;
+  const payment = await payments(db)
+    .where("p.owner", "=", owner)
+    .where("p.id", "=", paymentId)
+    .executeTakeFirst();
   if (!payment) throw new NotFoundError("That payment is not in this bank.");
   return payment;
 }
@@ -339,14 +656,23 @@ async function listPayments(
   owner: Owner,
   input: { customerId?: string; status?: string; limit?: number },
 ): Promise<{ payments: PaymentView[] }> {
-  const payments = await db<PaymentView[]>`
-    select ${paymentColumns(db)} from ${paymentFrom(db)}
-    where p.owner = ${owner}
-      ${input.customerId ? db`and (fa.customer_id = ${input.customerId} or ta.customer_id = ${input.customerId})` : db``}
-      ${input.status ? db`and p.status = ${input.status}` : db``}
-    order by p.created_at desc
-    limit ${input.limit ?? LIMITS.pageSize}`;
-  return { payments };
+  let query = payments(db).where("p.owner", "=", owner);
+  const customerId = input.customerId;
+  if (customerId) {
+    query = query.where((eb) =>
+      eb.or([
+        eb("fa.customerId", "=", customerId),
+        eb("ta.customerId", "=", customerId),
+      ]),
+    );
+  }
+  if (input.status) query = query.where("p.status", "=", input.status);
+  return {
+    payments: await query
+      .orderBy("p.createdAt", "desc")
+      .limit(input.limit ?? LIMITS.pageSize)
+      .execute(),
+  };
 }
 
 async function listCardActivity(
@@ -354,18 +680,36 @@ async function listCardActivity(
   owner: Owner,
   input: { cardId: string; limit?: number },
 ): Promise<{ card: CardView; activity: CardAuthView[] }> {
-  const [[card], activity] = await Promise.all([
-    db<CardView[]>`
-      select ${cardColumns(db)} from bank.cards k
-      join bank.accounts a on a.id = k.account_id
-      where k.owner = ${owner} and k.id = ${input.cardId}`,
-    db<CardAuthView[]>`
-      select id, card_id, merchant, category, channel, amount, status,
-             decline_code, decline_reason, authorised_on, settled_on, created_at
-      from bank.card_authorisations
-      where owner = ${owner} and card_id = ${input.cardId}
-      order by created_at desc
-      limit ${input.limit ?? LIMITS.pageSize}`,
+  const [card, activity] = await Promise.all([
+    cards(db)
+      .where("k.owner", "=", owner)
+      .where("k.id", "=", input.cardId)
+      .executeTakeFirst(),
+    db
+      .selectFrom("bank.card_authorisations")
+      .select([
+        "id",
+        "cardId",
+        "merchant",
+        "category",
+        "channel",
+        "amount",
+        "status",
+        "declineCode",
+        "declineReason",
+        "authorisedOn",
+        "settledOn",
+        "createdAt",
+      ])
+      .where("owner", "=", owner)
+      .where("cardId", "=", input.cardId)
+      .orderBy("createdAt", "desc")
+      .limit(input.limit ?? LIMITS.pageSize)
+      .$narrowType<{
+        channel: CardAuthView["channel"];
+        status: CardAuthView["status"];
+      }>()
+      .execute(),
   ]);
   if (!card) throw new NotFoundError("That card is not in this bank.");
   return { card, activity };
@@ -376,13 +720,12 @@ async function listLoans(
   owner: Owner,
   input: { customerId?: string },
 ): Promise<{ loans: LoanView[] }> {
-  const loans = await db<LoanView[]>`
-    select ${loanColumns(db)} from bank.loans l
-    join bank.customers c on c.id = l.customer_id
-    where l.owner = ${owner}
-      ${input.customerId ? db`and l.customer_id = ${input.customerId}` : db``}
-    order by l.created_at desc limit 100`;
-  return { loans };
+  let query = loans(db).where("l.owner", "=", owner);
+  if (input.customerId)
+    query = query.where("l.customerId", "=", input.customerId);
+  return {
+    loans: await query.orderBy("l.createdAt", "desc").limit(100).execute(),
+  };
 }
 
 async function getLoan(
@@ -390,17 +733,30 @@ async function getLoan(
   owner: Owner,
   input: { loanId: string },
 ): Promise<LoanDetail> {
-  const [[loan], schedule] = await Promise.all([
-    db<Omit<LoanDetail, "schedule">[]>`
-      select ${loanColumns(db)}, l.declared_income, l.declared_expenses, l.decision
-      from bank.loans l
-      join bank.customers c on c.id = l.customer_id
-      where l.owner = ${owner} and l.id = ${input.loanId}`,
-    db<LoanDetail["schedule"]>`
-      select n, due_on, principal, interest, payment, balance_after, status, paid_on
-      from bank.loan_instalments
-      where owner = ${owner} and loan_id = ${input.loanId}
-      order by n`,
+  const [loan, schedule] = await Promise.all([
+    loans(db)
+      .select(["l.declaredIncome", "l.declaredExpenses", "l.decision"])
+      .where("l.owner", "=", owner)
+      .where("l.id", "=", input.loanId)
+      .$narrowType<{ decision: LoanDetail["decision"] }>()
+      .executeTakeFirst(),
+    db
+      .selectFrom("bank.loan_instalments")
+      .select([
+        "n",
+        "dueOn",
+        "principal",
+        "interest",
+        "payment",
+        "balanceAfter",
+        "status",
+        "paidOn",
+      ])
+      .where("owner", "=", owner)
+      .where("loanId", "=", input.loanId)
+      .orderBy("n")
+      .$narrowType<{ status: InstalmentView["status"] }>()
+      .execute(),
   ]);
   if (!loan) throw new NotFoundError("That loan is not in this bank.");
   return { ...loan, schedule };
@@ -411,31 +767,60 @@ async function listNotifications(
   owner: Owner,
   input: { customerId?: string; unreadOnly?: boolean; limit?: number },
 ): Promise<{ notifications: NotificationView[] }> {
-  const notifications = await db<NotificationView[]>`
-    select n.id, n.customer_id, c.name as customer_name, n.kind, n.title,
-           n.body, n.delivered, n.read_at, n.bank_time
-    from bank.notifications n
-    left join bank.customers c on c.id = n.customer_id
-    where n.owner = ${owner}
-      ${input.customerId ? db`and n.customer_id = ${input.customerId}` : db``}
-      ${input.unreadOnly ? db`and n.read_at is null` : db``}
-    order by n.created_at desc
-    limit ${input.limit ?? LIMITS.pageSize}`;
-  return { notifications };
+  let query = db
+    .selectFrom("bank.notifications as n")
+    .leftJoin("bank.customers as c", "c.id", "n.customerId")
+    .select([
+      "n.id",
+      "n.customerId",
+      "c.name as customerName",
+      "n.kind",
+      "n.title",
+      "n.body",
+      "n.delivered",
+      "n.readAt",
+      "n.bankTime",
+    ])
+    .where("n.owner", "=", owner);
+  if (input.customerId)
+    query = query.where("n.customerId", "=", input.customerId);
+  if (input.unreadOnly) query = query.where("n.readAt", "is", null);
+  return {
+    notifications: await query
+      .orderBy("n.createdAt", "desc")
+      .limit(input.limit ?? LIMITS.pageSize)
+      .$narrowType<{ delivered: NotificationView["delivered"] }>()
+      .execute(),
+  };
 }
+
+/** Statements with their closing balance read from the frozen body. */
+const statements = (db: Db) =>
+  db
+    .selectFrom("bank.statements")
+    .select((eb) => [
+      "id",
+      "accountId",
+      "periodStart",
+      "periodEnd",
+      sql<number>`(${eb.ref("body")} ->> 'closingBalance')::bigint`.as(
+        "closingBalance",
+      ),
+      "createdAt",
+    ]);
 
 async function listStatements(
   db: Db,
   owner: Owner,
   input: { accountId: string },
 ): Promise<{ statements: StatementSummary[] }> {
-  const statements = await db<StatementSummary[]>`
-    select id, account_id, period_start, period_end,
-           (body ->> 'closingBalance')::bigint as closing_balance, created_at
-    from bank.statements
-    where owner = ${owner} and account_id = ${input.accountId}
-    order by period_start desc`;
-  return { statements };
+  return {
+    statements: await statements(db)
+      .where("owner", "=", owner)
+      .where("accountId", "=", input.accountId)
+      .orderBy("periodStart", "desc")
+      .execute(),
+  };
 }
 
 async function getStatement(
@@ -443,11 +828,12 @@ async function getStatement(
   owner: Owner,
   input: { statementId: string },
 ): Promise<StatementView> {
-  const [statement] = await db<StatementView[]>`
-    select id, account_id, period_start, period_end,
-           (body ->> 'closingBalance')::bigint as closing_balance, created_at, body
-    from bank.statements
-    where owner = ${owner} and id = ${input.statementId}`;
+  const statement = await statements(db)
+    .select("body")
+    .where("owner", "=", owner)
+    .where("id", "=", input.statementId)
+    .$narrowType<{ body: StatementBody }>()
+    .executeTakeFirst();
   if (!statement)
     throw new NotFoundError("That statement is not in this bank.");
   return statement;
@@ -458,17 +844,35 @@ async function listDisputes(
   owner: Owner,
   input: { customerId?: string },
 ): Promise<{ disputes: DisputeView[] }> {
-  const disputes = await db<DisputeView[]>`
-    select d.id, d.customer_id, c.name as customer_name, d.account_id,
-           a.number as account_number, d.entry_id, d.amount, d.reason,
-           d.detail, d.status, d.resolution_note, d.opened_on, d.resolved_on
-    from bank.disputes d
-    join bank.customers c on c.id = d.customer_id
-    join bank.accounts a on a.id = d.account_id
-    where d.owner = ${owner}
-      ${input.customerId ? db`and d.customer_id = ${input.customerId}` : db``}
-    order by d.created_at desc limit 100`;
-  return { disputes };
+  let query = db
+    .selectFrom("bank.disputes as d")
+    .innerJoin("bank.customers as c", "c.id", "d.customerId")
+    .innerJoin("bank.accounts as a", "a.id", "d.accountId")
+    .select([
+      "d.id",
+      "d.customerId",
+      "c.name as customerName",
+      "d.accountId",
+      "a.number as accountNumber",
+      "d.entryId",
+      "d.amount",
+      "d.reason",
+      "d.detail",
+      "d.status",
+      "d.resolutionNote",
+      "d.openedOn",
+      "d.resolvedOn",
+    ])
+    .where("d.owner", "=", owner);
+  if (input.customerId)
+    query = query.where("d.customerId", "=", input.customerId);
+  return {
+    disputes: await query
+      .orderBy("d.createdAt", "desc")
+      .limit(100)
+      .$narrowType<{ status: DisputeView["status"] }>()
+      .execute(),
+  };
 }
 
 const SECTION: Record<string, string> = {
@@ -483,30 +887,53 @@ export async function trialBalance(
   db: Db,
   owner: Owner,
 ): Promise<TrialBalanceView> {
-  const [rows, reconciliation, [counts]] = await Promise.all([
-    db<
-      {
-        accountId: string;
-        number: string;
-        name: string;
-        kind: TrialBalanceView["rows"][number]["kind"];
-        glCode: string | null;
-        normalSide: "D" | "C";
-        debits: number;
-        credits: number;
-      }[]
-    >`
-      select a.id as account_id, a.number, a.name, a.kind, a.gl_code,
-             a.normal_side, b.debits, b.credits
-      from bank.accounts a
-      join bank.account_balances b on b.account_id = a.id
-      where a.owner = ${owner}
-      order by coalesce(a.gl_code, case a.kind when 'loan' then '1300' else '2000' end), a.number`,
-    db<TrialBalanceView["reconciliation"]>`
-      select number, problem, materialised, ledger from bank.reconcile(${owner})`,
-    db<{ entries: number; postings: number }[]>`
-      select (select count(*)::int from bank.journal_entries where owner = ${owner}) as entries,
-             (select count(*)::int from bank.postings where owner = ${owner}) as postings`,
+  const [rows, reconciliation, counts] = await Promise.all([
+    db
+      .selectFrom("bank.accounts as a")
+      .innerJoin("bank.account_balances as b", "b.accountId", "a.id")
+      .select([
+        "a.id as accountId",
+        "a.number",
+        "a.name",
+        "a.kind",
+        "a.glCode",
+        "a.normalSide",
+        "b.debits",
+        "b.credits",
+      ])
+      .where("a.owner", "=", owner)
+      .orderBy(
+        (eb) =>
+          sql`coalesce(${eb.ref("a.glCode")}, case ${eb.ref("a.kind")} when 'loan' then '1300' else '2000' end)`,
+      )
+      .orderBy("a.number")
+      .$narrowType<{ kind: AccountKind; normalSide: "D" | "C" }>()
+      .execute(),
+    // `bank.reconcile(p_owner) returns table(account_id uuid, number text,
+    // problem text, materialised bigint, ledger bigint)`: the accounts whose
+    // balance is not the sum of their postings.
+    sql<TrialBalanceView["reconciliation"][number]>`
+      select number, problem, materialised, ledger from bank.reconcile(${owner})`
+      .execute(db)
+      .then((result) => result.rows),
+    db
+      .selectNoFrom((eb) => [
+        eb
+          .selectFrom("bank.journal_entries")
+          .select(count.as("count"))
+          .where("owner", "=", owner)
+          .$asScalar()
+          .$notNull()
+          .as("entries"),
+        eb
+          .selectFrom("bank.postings")
+          .select(count.as("count"))
+          .where("owner", "=", owner)
+          .$asScalar()
+          .$notNull()
+          .as("postings"),
+      ])
+      .executeTakeFirst(),
   ]);
   const totalDebits = rows.reduce((sum, row) => sum + row.debits, 0);
   const totalCredits = rows.reduce((sum, row) => sum + row.credits, 0);
@@ -544,20 +971,51 @@ async function listLedger(
   input: { limit?: number; beforeId?: number; accountId?: string },
 ): Promise<{ entries: LedgerEntryView[]; nextBeforeId: number | null }> {
   const limit = input.limit ?? 30;
-  const entries = await db<LedgerEntryView[]>`
-    select e.id, e.entry_date as date, e.created_at as at, e.kind,
-           e.description, e.via, e.reverses_entry_id,
-           (select jsonb_agg(jsonb_build_object(
-              'accountId', p.account_id, 'number', a.number, 'name', a.name,
-              'direction', p.direction, 'amount', p.amount) order by p.id)
-            from bank.postings p join bank.accounts a on a.id = p.account_id
-            where p.entry_id = e.id) as postings
-    from bank.journal_entries e
-    where e.owner = ${owner}
-      ${input.beforeId ? db`and e.id < ${input.beforeId}` : db``}
-      ${input.accountId ? db`and exists (select 1 from bank.postings x where x.entry_id = e.id and x.account_id = ${input.accountId})` : db``}
-    order by e.id desc
-    limit ${limit + 1}`;
+  let query = db
+    .selectFrom("bank.journal_entries as e")
+    .select((eb) => [
+      "e.id",
+      "e.entryDate as date",
+      "e.createdAt as at",
+      "e.kind",
+      "e.description",
+      "e.via",
+      "e.reversesEntryId",
+      eb
+        .selectFrom("bank.postings as p")
+        .innerJoin("bank.accounts as a", "a.id", "p.accountId")
+        .select((sub) =>
+          sql<LedgerEntryView["postings"]>`jsonb_agg(jsonb_build_object(
+              'accountId', ${sub.ref("p.accountId")}, 'number', ${sub.ref("a.number")},
+              'name', ${sub.ref("a.name")}, 'direction', ${sub.ref("p.direction")},
+              'amount', ${sub.ref("p.amount")}) order by ${sub.ref("p.id")})`.as(
+            "postings",
+          ),
+        )
+        .whereRef("p.entryId", "=", "e.id")
+        .$asScalar()
+        // An entry has at least two postings (the database refuses fewer).
+        .$notNull()
+        .as("postings"),
+    ])
+    .where("e.owner", "=", owner);
+  if (input.beforeId) query = query.where("e.id", "<", input.beforeId);
+  const accountId = input.accountId;
+  if (accountId) {
+    query = query.where((eb) =>
+      eb.exists(
+        eb
+          .selectFrom("bank.postings as x")
+          .select(sql<number>`1`.as("one"))
+          .whereRef("x.entryId", "=", "e.id")
+          .where("x.accountId", "=", accountId),
+      ),
+    );
+  }
+  const entries = await query
+    .orderBy("e.id", "desc")
+    .limit(limit + 1)
+    .execute();
   const page = entries.slice(0, limit);
   return {
     entries: page,
@@ -567,39 +1025,72 @@ async function listLedger(
 
 async function operations(db: Db, owner: Owner): Promise<OperationsView> {
   const [byTopic, recent, workflows, holds, clearing] = await Promise.all([
-    db<{ topic: string; status: string; count: number }[]>`
-      select topic, status, count(*)::int as count from bank.outbox
-      where owner = ${owner} group by topic, status`,
-    db<OperationsView["outbox"]["recent"]>`
-      select id, topic, status, attempts, created_at from bank.outbox
-      where owner = ${owner} order by id desc limit 12`,
-    db<WorkflowRunView[]>`
-      select id, kind, subject, status, wake_at, steps, detail, started_at, ended_at
-      from bank.workflow_runs
-      where owner = ${owner}
-      order by (status in ('running', 'sleeping', 'waiting')) desc, started_at desc
-      limit 40`,
-    db<OperationsView["holds"]>`
-      select ${holdColumns(db)}, a.number as account_number from bank.holds h
-      join bank.accounts a on a.id = h.account_id
-      where h.owner = ${owner} and h.status = 'active'
-      order by h.created_at desc limit 50`,
-    db<PaymentView[]>`
-      select ${paymentColumns(db)} from ${paymentFrom(db)}
-      where p.owner = ${owner} and p.status in ('clearing', 'held')
-      order by p.created_at desc limit 50`,
+    db
+      .selectFrom("bank.outbox")
+      .select(["topic", "status", count.as("count")])
+      .where("owner", "=", owner)
+      .groupBy(["topic", "status"])
+      .execute(),
+    db
+      .selectFrom("bank.outbox")
+      .select(["id", "topic", "status", "attempts", "createdAt"])
+      .where("owner", "=", owner)
+      .orderBy("id", "desc")
+      .limit(12)
+      .execute(),
+    db
+      .selectFrom("bank.workflow_runs")
+      .select([
+        "id",
+        "kind",
+        "subject",
+        "status",
+        "wakeAt",
+        "steps",
+        "detail",
+        "startedAt",
+        "endedAt",
+      ])
+      .where("owner", "=", owner)
+      .orderBy(
+        (eb) => eb("status", "in", ["running", "sleeping", "waiting"]),
+        "desc",
+      )
+      .orderBy("startedAt", "desc")
+      .limit(40)
+      .$narrowType<{
+        status: WorkflowRunView["status"];
+        steps: WorkflowRunView["steps"];
+      }>()
+      .execute(),
+    db
+      .selectFrom("bank.holds as h")
+      .innerJoin("bank.accounts as a", "a.id", "h.accountId")
+      .select([...holdColumns, "a.number as accountNumber"])
+      .where("h.owner", "=", owner)
+      .where("h.status", "=", "active")
+      .orderBy("h.createdAt", "desc")
+      .limit(50)
+      .$narrowType<HoldWords>()
+      .execute(),
+    payments(db)
+      .where("p.owner", "=", owner)
+      .where("p.status", "in", ["clearing", "held"])
+      .orderBy("p.createdAt", "desc")
+      .limit(50)
+      .execute(),
   ]);
-  const count = (status: string) =>
+  const countOf = (status: string) =>
     byTopic
       .filter((row) => row.status === status)
       .reduce((sum, row) => sum + row.count, 0);
   const topics = [...new Set(byTopic.map((row) => row.topic))].sort();
   return {
     outbox: {
-      pending: count("pending"),
-      dispatched: count("dispatched"),
-      done: count("done"),
-      failed: count("failed"),
+      pending: countOf("pending"),
+      dispatched: countOf("dispatched"),
+      done: countOf("done"),
+      failed: countOf("failed"),
       byTopic: topics.map((topic) => ({
         topic,
         waiting: byTopic
@@ -626,25 +1117,50 @@ async function listAlerts(
   owner: Owner,
   input: { status?: string },
 ): Promise<{ alerts: AlertView[] }> {
-  const alerts = await db<AlertView[]>`
-    select al.id, al.customer_id, c.name as customer_name,
-           a.number as account_number, al.payment_id,
-           case when p.id is null then null else jsonb_build_object(
-             'amount', p.amount, 'counterparty', p.counterparty,
-             'status', p.status, 'kind', p.kind) end as payment,
-           al.severity, al.holding, al.findings, al.summary, al.status,
-           s.name as decided_by_name, al.decision_note, al.raised_at,
-           al.review_by, al.decided_at
-    from bank.alerts al
-    left join bank.customers c on c.id = al.customer_id
-    left join bank.accounts a on a.id = al.account_id
-    left join bank.payments p on p.id = al.payment_id
-    left join bank.staff s on s.id = al.decided_by
-    where al.owner = ${owner}
-      ${input.status ? db`and al.status = ${input.status}` : db``}
-    order by (al.status = 'open') desc, al.created_at desc
-    limit 100`;
-  return { alerts };
+  let query = db
+    .selectFrom("bank.alerts as al")
+    .leftJoin("bank.customers as c", "c.id", "al.customerId")
+    .leftJoin("bank.accounts as a", "a.id", "al.accountId")
+    .leftJoin("bank.payments as p", "p.id", "al.paymentId")
+    .leftJoin("bank.staff as s", "s.id", "al.decidedBy")
+    .select((eb) => [
+      "al.id",
+      "al.customerId",
+      "c.name as customerName",
+      "a.number as accountNumber",
+      "al.paymentId",
+      sql<
+        AlertView["payment"]
+      >`case when ${eb.ref("p.id")} is null then null else jsonb_build_object(
+        'amount', ${eb.ref("p.amount")}, 'counterparty', ${eb.ref("p.counterparty")},
+        'status', ${eb.ref("p.status")}, 'kind', ${eb.ref("p.kind")}) end`.as(
+        "payment",
+      ),
+      "al.severity",
+      "al.holding",
+      "al.findings",
+      "al.summary",
+      "al.status",
+      "s.name as decidedByName",
+      "al.decisionNote",
+      "al.raisedAt",
+      "al.reviewBy",
+      "al.decidedAt",
+    ])
+    .where("al.owner", "=", owner);
+  if (input.status) query = query.where("al.status", "=", input.status);
+  return {
+    alerts: await query
+      .orderBy((eb) => eb("al.status", "=", "open"), "desc")
+      .orderBy("al.createdAt", "desc")
+      .limit(100)
+      .$narrowType<{
+        severity: AlertView["severity"];
+        findings: AlertView["findings"];
+        status: AlertView["status"];
+      }>()
+      .execute(),
+  };
 }
 
 async function listApprovals(
@@ -652,18 +1168,34 @@ async function listApprovals(
   owner: Owner,
   input: { status?: string },
 ): Promise<{ approvals: ApprovalView[] }> {
-  const rows = await db<Omit<ApprovalView, "commandTitle">[]>`
-    select ap.id, ap.command, ap.summary, ap.reason, ap.amount,
-           ap.requested_by, rs.name as requested_by_name, ap.requested_via,
-           ap.status, ds.name as decided_by_name, ap.decision_note,
-           ap.created_at, ap.decided_at
-    from bank.approvals ap
-    left join bank.staff rs on rs.id = ap.requested_by
-    left join bank.staff ds on ds.id = ap.decided_by
-    where ap.owner = ${owner}
-      ${input.status ? db`and ap.status = ${input.status}` : db``}
-    order by (ap.status = 'pending') desc, ap.created_at desc
-    limit 100`;
+  let query = db
+    .selectFrom("bank.approvals as ap")
+    .leftJoin("bank.staff as rs", "rs.id", "ap.requestedBy")
+    .leftJoin("bank.staff as ds", "ds.id", "ap.decidedBy")
+    .select([
+      "ap.id",
+      "ap.command",
+      "ap.summary",
+      "ap.reason",
+      "ap.amount",
+      "ap.requestedBy",
+      "rs.name as requestedByName",
+      "ap.requestedVia",
+      "ap.status",
+      "ds.name as decidedByName",
+      "ap.decisionNote",
+      "ap.createdAt",
+      "ap.decidedAt",
+    ])
+    .where("ap.owner", "=", owner);
+  if (input.status) query = query.where("ap.status", "=", input.status);
+  const rows = await query
+    .orderBy((eb) => eb("ap.status", "=", "pending"), "desc")
+    .orderBy("ap.createdAt", "desc")
+    .limit(100)
+    // The maker is a Staff member of this bank (a foreign key), so the name is there.
+    .$narrowType<{ requestedByName: string; status: ApprovalView["status"] }>()
+    .execute();
   return {
     approvals: rows.map((row) => ({
       ...row,
@@ -677,15 +1209,39 @@ export async function listConfirmations(
   owner: Owner,
   input: { sessionId?: string } = {},
 ): Promise<{ confirmations: ConfirmationView[] }> {
-  const rows = await db<Omit<ConfirmationView, "commandTitle">[]>`
-    select id, command, summary, requested_via, staff_id, session_id,
-           case when status = 'pending' and expires_at <= now() then 'expired' else status end as status,
-           result ->> 'message' as result_message, created_at, expires_at
-    from bank.confirmations
-    where owner = ${owner}
-      ${input.sessionId ? db`and session_id = ${input.sessionId}` : db``}
-    order by created_at desc
-    limit 50`;
+  let query = db
+    .selectFrom("bank.confirmations")
+    .select((eb) => [
+      "id",
+      "command",
+      "summary",
+      "requestedVia",
+      "staffId",
+      "sessionId",
+      eb
+        .case()
+        .when(
+          eb.and([
+            eb("status", "=", "pending"),
+            eb("expiresAt", "<=", sql<string>`now()`),
+          ]),
+        )
+        .then("expired")
+        .else(eb.ref("status"))
+        .end()
+        .$notNull()
+        .as("status"),
+      sql<string | null>`${eb.ref("result")} ->> 'message'`.as("resultMessage"),
+      "createdAt",
+      "expiresAt",
+    ])
+    .where("owner", "=", owner);
+  if (input.sessionId) query = query.where("sessionId", "=", input.sessionId);
+  const rows = await query
+    .orderBy("createdAt", "desc")
+    .limit(50)
+    .$narrowType<{ status: ConfirmationView["status"] }>()
+    .execute();
   return {
     confirmations: rows.map((row) => ({
       ...row,
@@ -706,24 +1262,44 @@ async function listAudit(
   },
 ): Promise<AuditPage> {
   const limit = input.limit ?? LIMITS.auditPageSize;
-  const rows = await db<
-    (AuditPage["events"][number] & { costUsd: string | null })[]
-  >`
-    select id, actor_kind, actor_label, via, action, target_kind, target_id,
-           summary, detail, session_id, model, input_tokens, output_tokens,
-           cost_usd, bank_time, created_at
-    from bank.audit_events
-    where owner = ${owner}
-      ${input.beforeId ? db`and id < ${input.beforeId}` : db``}
-      ${input.action ? db`and action = ${input.action}` : db``}
-      ${input.actorKind ? db`and actor_kind = ${input.actorKind}` : db``}
-      ${input.sessionId ? db`and session_id = ${input.sessionId}` : db``}
-    order by id desc
-    limit ${limit + 1}`;
-  const page = rows.slice(0, limit).map((row) => ({
-    ...row,
-    costUsd: row.costUsd === null ? null : Number(row.costUsd),
-  }));
+  let query = db
+    .selectFrom("bank.audit_events")
+    .select([
+      "id",
+      "actorKind",
+      "actorLabel",
+      "via",
+      "action",
+      "targetKind",
+      "targetId",
+      "summary",
+      "detail",
+      "sessionId",
+      "model",
+      "inputTokens",
+      "outputTokens",
+      "costUsd",
+      "bankTime",
+      "createdAt",
+    ])
+    .where("owner", "=", owner);
+  if (input.beforeId) query = query.where("id", "<", input.beforeId);
+  if (input.action) query = query.where("action", "=", input.action);
+  if (input.actorKind) query = query.where("actorKind", "=", input.actorKind);
+  if (input.sessionId) query = query.where("sessionId", "=", input.sessionId);
+  const rows = await query
+    .orderBy("id", "desc")
+    .limit(limit + 1)
+    .$narrowType<{ actorKind: AuditEventView["actorKind"] }>()
+    .execute();
+  const page = rows.slice(0, limit).map(
+    (row): AuditEventView => ({
+      ...row,
+      // `auditIn` writes an object (`redactDetail`), never another JSON value.
+      detail: row.detail as AuditEventView["detail"],
+      costUsd: row.costUsd === null ? null : Number(row.costUsd),
+    }),
+  );
   return {
     events: page,
     nextBeforeId: rows.length > limit ? (page.at(-1)?.id ?? null) : null,

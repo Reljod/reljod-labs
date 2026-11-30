@@ -13,13 +13,19 @@ import type {
 } from "../domain/views";
 import type { Actor } from "./actor";
 import {
+  type BankDatabase,
+  bankToday,
+  jsonb,
+  openBankDatabase,
+  sql,
+} from "./client";
+import {
   clearPayment,
   EOD_STEPS,
   eodDates,
   reviewDeadline,
   runEodStep,
 } from "./day";
-import { makePool, type Pool } from "./db";
 import { runRead, runWrite } from "./engine";
 import {
   ForbiddenError,
@@ -41,7 +47,7 @@ const OWNER = "host:00000000-0000-4000-8000-0000000000aa" as Owner;
 const OTHER = "host:00000000-0000-4000-8000-0000000000bb" as Owner;
 
 describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
-  let pool: Pool;
+  let db: BankDatabase;
   let staff: Record<string, Staff>;
   let mara: CustomerDetail;
   let joren: CustomerDetail;
@@ -60,14 +66,14 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     name: string,
     input: unknown = {},
     actor = as("ines-maro"),
-  ) => runRead(pool, actor, name, input) as Promise<T>;
+  ) => runRead(db, actor, name, input) as Promise<T>;
   const write = (
     name: string,
     input: unknown,
     actor = as("ines-maro"),
     key?: string,
   ) =>
-    runWrite(pool, actor, name, input, {
+    runWrite(db, actor, name, input, {
       idempotencyKey: key ?? crypto.randomUUID(),
     });
   const done = (outcome: WriteOutcome) => {
@@ -97,14 +103,21 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
   };
 
   beforeAll(async () => {
-    pool = makePool(url as string, 12);
-    await pool`delete from bank.banks where owner in (${OWNER}, ${OTHER})`;
+    db = openBankDatabase(url as string, 12);
+    await db
+      .deleteFrom("bank.banks")
+      .where("owner", "in", [OWNER, OTHER])
+      .execute();
     forgetBank(OWNER);
     forgetBank(OTHER);
-    await ensureBank(pool, OWNER);
-    await ensureBank(pool, OTHER);
-    const rows = await pool<Staff[]>`
-      select id, key, name, title, role, initials from bank.staff where owner = ${OWNER}`;
+    await ensureBank(db, OWNER);
+    await ensureBank(db, OTHER);
+    const rows = await db
+      .selectFrom("bank.staff")
+      .select(["id", "key", "name", "title", "role", "initials"])
+      .where("owner", "=", OWNER)
+      .$narrowType<{ role: Staff["role"] }>()
+      .execute();
     staff = Object.fromEntries(rows.map((row) => [row.key, row]));
     mara = await customer("Mara Voss");
     joren = await customer("Joren Pike");
@@ -112,7 +125,7 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
   }, 60_000);
 
   afterAll(async () => {
-    await pool?.end();
+    await db?.destroy();
   });
 
   it("seeds a bank whose trial balance nets to zero and reconciles", async () => {
@@ -123,7 +136,7 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     await expectBooksSound();
     // Seeding again changes nothing.
     forgetBank(OWNER);
-    await ensureBank(pool, OWNER);
+    await ensureBank(db, OWNER);
     expect((await books()).entries).toBe(tb.entries);
   });
 
@@ -132,52 +145,94 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
       row.number.startsWith("90"),
     ) as { accountId: string };
     await expect(
-      pool.begin(async (tx) => {
-        const [entry] = await tx<{ id: number }[]>`
-          insert into bank.journal_entries (owner, entry_date, kind, description)
-          values (${OWNER}, bank.today(${OWNER}), 'test', 'one-sided') returning id`;
-        await tx`
-          insert into bank.postings (entry_id, owner, account_id, direction, amount)
-          values (${entry?.id ?? 0}, ${OWNER}, ${cash.accountId}, 'D', 100)`;
+      db.transaction().execute(async (tx) => {
+        const entry = await tx
+          .insertInto("bank.journal_entries")
+          .values({
+            owner: OWNER,
+            entryDate: bankToday(OWNER),
+            kind: "test",
+            description: "one-sided",
+          })
+          .returning("id")
+          .executeTakeFirst();
+        await tx
+          .insertInto("bank.postings")
+          .values({
+            entryId: entry?.id ?? 0,
+            owner: OWNER,
+            accountId: cash.accountId,
+            direction: "D",
+            amount: 100,
+          })
+          .execute();
       }),
     ).rejects.toThrow(/does not balance/);
     await expect(
-      pool`select bank.post_entry(${OWNER}, 'test', 'lopsided', ${pool.json([
+      sql`select bank.post_entry(${OWNER}, 'test', 'lopsided', ${jsonb([
         { account: cash.accountId, dir: "D", amount: 100 },
         { account: current(mara).id, dir: "C", amount: 99 },
-      ])})`,
+      ])})`.execute(db),
     ).rejects.toThrow(/does not balance/);
     await expectBooksSound();
   });
 
   it("refuses UPDATE, DELETE and TRUNCATE on the ledger and the Audit trail, and late postings", async () => {
-    const [posting] = await pool<
-      { id: number; entryId: number; accountId: string }[]
-    >`
-      select id, entry_id, account_id from bank.postings where owner = ${OWNER} limit 1`;
+    const posting = await db
+      .selectFrom("bank.postings")
+      .select(["id", "entryId", "accountId"])
+      .where("owner", "=", OWNER)
+      .limit(1)
+      .executeTakeFirst();
     await expect(
-      pool`update bank.postings set amount = amount + 1 where id = ${posting?.id ?? 0}`,
+      db
+        .updateTable("bank.postings")
+        .set((eb) => ({ amount: eb("amount", "+", 1) }))
+        .where("id", "=", posting?.id ?? 0)
+        .execute(),
     ).rejects.toThrow(/append-only/);
     await expect(
-      pool`delete from bank.postings where id = ${posting?.id ?? 0}`,
+      db
+        .deleteFrom("bank.postings")
+        .where("id", "=", posting?.id ?? 0)
+        .execute(),
     ).rejects.toThrow(/append-only/);
     await expect(
-      pool`update bank.journal_entries set description = 'x' where id = ${posting?.entryId ?? 0}`,
+      db
+        .updateTable("bank.journal_entries")
+        .set({ description: "x" })
+        .where("id", "=", posting?.entryId ?? 0)
+        .execute(),
     ).rejects.toThrow(/append-only/);
     await expect(
-      pool`delete from bank.journal_entries where id = ${posting?.entryId ?? 0}`,
+      db
+        .deleteFrom("bank.journal_entries")
+        .where("id", "=", posting?.entryId ?? 0)
+        .execute(),
     ).rejects.toThrow(/append-only/);
-    await expect(pool`truncate bank.postings`).rejects.toThrow();
+    await expect(sql`truncate bank.postings`.execute(db)).rejects.toThrow();
     await expect(
-      pool`update bank.audit_events set summary = 'x' where owner = ${OWNER}`,
+      db
+        .updateTable("bank.audit_events")
+        .set({ summary: "x" })
+        .where("owner", "=", OWNER)
+        .execute(),
     ).rejects.toThrow(/append-only/);
     await expect(
-      pool`delete from bank.audit_events where owner = ${OWNER}`,
+      db.deleteFrom("bank.audit_events").where("owner", "=", OWNER).execute(),
     ).rejects.toThrow(/append-only/);
     // An entry is sealed when its transaction commits.
     await expect(
-      pool`insert into bank.postings (entry_id, owner, account_id, direction, amount)
-           values (${posting?.entryId ?? 0}, ${OWNER}, ${posting?.accountId ?? ""}, 'D', 5)`,
+      db
+        .insertInto("bank.postings")
+        .values({
+          entryId: posting?.entryId ?? 0,
+          owner: OWNER,
+          accountId: posting?.accountId ?? "",
+          direction: "D",
+          amount: 5,
+        })
+        .execute(),
     ).rejects.toThrow(/sealed/);
   });
 
@@ -258,33 +313,33 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     const from = current(mara);
     const balance = (await account(from.id)).balance;
     await expect(
-      pool`select bank.post_entry(${OWNER}, 'test', 'too much', ${pool.json([
+      sql`select bank.post_entry(${OWNER}, 'test', 'too much', ${jsonb([
         { account: from.id, dir: "D", amount: balance + 1 },
         { account: current(joren).id, dir: "C", amount: balance + 1 },
-      ])})`,
+      ])})`.execute(db),
     ).rejects.toMatchObject({ code: "BK001" });
     // And another Owner's account cannot be posted to.
     const other = (await runRead(
-      pool,
+      db,
       { ...as("ines-maro"), owner: OTHER },
       "get_trial_balance",
       {},
     )) as TrialBalanceView;
     await expect(
-      pool`select bank.post_entry(${OWNER}, 'test', 'cross-owner', ${pool.json([
+      sql`select bank.post_entry(${OWNER}, 'test', 'cross-owner', ${jsonb([
         { account: from.id, dir: "D", amount: 1 },
         { account: other.rows[0]?.accountId, dir: "C", amount: 1 },
-      ])})`,
+      ])})`.execute(db),
     ).rejects.toMatchObject({ code: "BK404" });
   });
 
   it("scopes every read and write to the Owner", async () => {
     const stranger: Actor = { ...as("ines-maro"), owner: OTHER };
     await expect(
-      runRead(pool, stranger, "get_account", { accountId: current(mara).id }),
+      runRead(db, stranger, "get_account", { accountId: current(mara).id }),
     ).rejects.toBeInstanceOf(NotFoundError);
     await expect(
-      runWrite(pool, stranger, "transfer", {
+      runWrite(db, stranger, "transfer", {
         fromAccountId: current(mara).id,
         toAccountNumber: current(joren).number,
         amount: 1_00,
@@ -343,7 +398,7 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     ).transactions)
       expect(ids).not.toContain(row.id);
     await expect(
-      runRead(pool, { ...as("ines-maro"), owner: OTHER }, "list_transactions", {
+      runRead(db, { ...as("ines-maro"), owner: OTHER }, "list_transactions", {
         accountId,
         query: "greenmarket",
       }),
@@ -515,17 +570,15 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     expect((await account(from.id)).balance).toBe(
       start.balance - 300_00 - 200_00 - 1_50,
     );
-    expect((await clearPayment(pool, OWNER, sent.paymentId)).state).toBe(
+    expect((await clearPayment(db, OWNER, sent.paymentId)).state).toBe(
       "waiting",
     );
     await write("advance_clock", { days: 3 });
-    expect((await clearPayment(pool, OWNER, sent.paymentId)).state).toBe(
+    expect((await clearPayment(db, OWNER, sent.paymentId)).state).toBe(
       "settled",
     );
-    expect((await clearPayment(pool, OWNER, sent.paymentId)).state).toBe(
-      "gone",
-    );
-    expect((await clearPayment(pool, OWNER, returned.paymentId)).state).toBe(
+    expect((await clearPayment(db, OWNER, sent.paymentId)).state).toBe("gone");
+    expect((await clearPayment(db, OWNER, returned.paymentId)).state).toBe(
       "returned",
     );
     // The returned payment came back, less the returned-payment fee.
@@ -566,11 +619,11 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
         note: "looks fine",
       }),
     ).rejects.toBeInstanceOf(ForbiddenError);
-    expect((await reviewDeadline(pool, OWNER, held.alertId)).state).toBe(
+    expect((await reviewDeadline(db, OWNER, held.alertId)).state).toBe(
       "waiting",
     );
     await write("advance_clock", { days: 2 });
-    expect((await reviewDeadline(pool, OWNER, held.alertId)).state).toBe(
+    expect((await reviewDeadline(db, OWNER, held.alertId)).state).toBe(
       "timed_out",
     );
     const after = await account(from.id);
@@ -682,14 +735,14 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     const { disburseLoan } = await import("./write-cards-loans");
     const today = (await read<OverviewView>("get_overview")).bankDate;
     const before = await account(current(mara).id);
-    const paidOut = await pool.begin((tx) =>
-      disburseLoan(tx as never, OWNER, offered.loanId, today),
-    );
+    const paidOut = await db
+      .transaction()
+      .execute((tx) => disburseLoan(tx, OWNER, offered.loanId, today));
     expect(paidOut.disbursed).toBe(true);
     // Running it again pays nothing out twice.
-    const again = await pool.begin((tx) =>
-      disburseLoan(tx as never, OWNER, offered.loanId, today),
-    );
+    const again = await db
+      .transaction()
+      .execute((tx) => disburseLoan(tx, OWNER, offered.loanId, today));
     expect(again.disbursed).toBe(false);
     expect((await account(current(mara).id)).balance).toBe(
       before.balance + 6_000_00,
@@ -707,20 +760,24 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     await write("advance_clock", { days: 31 });
     await write("advance_clock", { days: 4 });
     const overview = await read<OverviewView>("get_overview");
-    const dates = await eodDates(pool, OWNER, addDays(overview.bankDate, -1));
+    const dates = await eodDates(db, OWNER, addDays(overview.bankDate, -1));
     expect(dates.length).toBeGreaterThanOrEqual(35);
     for (const date of dates) {
-      for (const step of EOD_STEPS) await runEodStep(pool, OWNER, date, step);
+      for (const step of EOD_STEPS) await runEodStep(db, OWNER, date, step);
     }
     const entries = (await books()).entries;
     // A retried step does nothing more.
     const last = dates.at(-1) as string;
-    for (const step of EOD_STEPS) await runEodStep(pool, OWNER, last, step);
+    for (const step of EOD_STEPS) await runEodStep(db, OWNER, last, step);
     expect((await books()).entries).toBe(entries);
     expect((await read<OverviewView>("get_overview")).eodThrough).toBe(last);
-    const laterEod = await pool`
-      select 1 from bank.journal_entries
-      where owner = ${OWNER} and via = 'workflow' and entry_date > ${last}`;
+    const laterEod = await db
+      .selectFrom("bank.journal_entries")
+      .select("id")
+      .where("owner", "=", OWNER)
+      .where("via", "=", "workflow")
+      .where("entryDate", ">", last)
+      .execute();
     expect(laterEod).toHaveLength(0);
     // Joren's next loan instalment was collected and savings interest was paid.
     const loan = (await customer("Joren Pike")).loans[0];
@@ -728,19 +785,106 @@ describe.skipIf(!url)("the bank's ledger, on Postgres", () => {
     const savings = (await customer("Joren Pike")).accounts.find(
       (item) => item.kind === "savings",
     );
-    const paid = await pool`
-      select 1 from bank.postings p join bank.journal_entries e on e.id = p.entry_id
-      where p.account_id = ${savings?.id ?? ""} and e.kind = 'interest_paid' and e.via = 'workflow'`;
+    const paid = await db
+      .selectFrom("bank.postings as p")
+      .innerJoin("bank.journal_entries as e", "e.id", "p.entryId")
+      .select("p.id")
+      .where("p.accountId", "=", savings?.id ?? "")
+      .where("e.kind", "=", "interest_paid")
+      .where("e.via", "=", "workflow")
+      .execute();
     expect(paid.length).toBeGreaterThan(0);
     await expectBooksSound();
   }, 180_000);
 
+  it("answers every read, with instants in the bank's `Z` form", async () => {
+    const ISO_Z = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+    const detail = await customer("Joren Pike");
+    const savings = detail.accounts.find((item) => item.kind === "savings");
+    const { statements } = await read<{ statements: { id: string }[] }>(
+      "list_statements",
+      { accountId: savings?.id },
+    );
+    expect(statements.length).toBeGreaterThan(0);
+    const inputs: Record<string, unknown> = {
+      get_overview: {},
+      list_customers: { search: "Joren" },
+      get_customer: { customerId: detail.customer.id },
+      get_account: { accountId: current(detail).id },
+      list_transactions: { accountId: current(detail).id, query: "a" },
+      spending_summary: { accountId: current(detail).id },
+      list_payments: { customerId: detail.customer.id },
+      list_card_activity: { cardId: detail.cards[0]?.id },
+      list_loans: { customerId: detail.customer.id },
+      get_loan: { loanId: detail.loans[0]?.id },
+      list_notifications: { customerId: detail.customer.id },
+      list_statements: { accountId: savings?.id },
+      get_statement: { statementId: statements[0]?.id },
+      list_disputes: {},
+      get_trial_balance: {},
+      list_ledger: { accountId: current(detail).id },
+      get_operations: {},
+      list_alerts: {},
+      list_approvals: {},
+      list_confirmations: {},
+      list_audit: {},
+      list_rules: {},
+      get_rule_history: { ruleId: "fees.payments" },
+    };
+    const { READS } = await import("./reads");
+    expect(Object.keys(inputs).sort()).toEqual(Object.keys(READS).sort());
+    const answers: Record<string, unknown> = {};
+    for (const [name, input] of Object.entries(inputs)) {
+      answers[name] = await read(name, input, as("odile-karn"));
+    }
+    const overview = answers.get_overview as OverviewView;
+    expect(overview.bankNow).toMatch(ISO_Z);
+    expect(overview.bankDate).toMatch(/^\d{4}-\d\d-\d\d$/);
+    const audit = answers.list_audit as {
+      events: { createdAt: string; bankTime: string }[];
+    };
+    expect(audit.events.length).toBeGreaterThan(0);
+    for (const event of audit.events) {
+      expect(event.createdAt).toMatch(ISO_Z);
+      expect(event.bankTime).toMatch(ISO_Z);
+    }
+    const ledger = answers.list_ledger as {
+      entries: { postings: { accountId: string; direction: string }[] }[];
+    };
+    // jsonb keys stay as written (`accountId`), not re-cased.
+    expect(ledger.entries[0]?.postings[0]).toHaveProperty("accountId");
+    const loan = answers.get_loan as {
+      schedule: unknown[];
+      outstanding: number;
+    };
+    expect(loan.schedule.length).toBeGreaterThan(0);
+    expect(typeof loan.outstanding).toBe("number");
+    const statement = answers.get_statement as {
+      closingBalance: number;
+      body: { closingBalance: number };
+    };
+    expect(statement.closingBalance).toBe(statement.body.closingBalance);
+  });
+
   it("an Owner's whole bank goes when the Owner is purged, and only then", async () => {
-    await pool`select access.purge_owner(${OTHER})`;
-    const [left] = await pool<{ count: number }[]>`
-      select (select count(*) from bank.postings where owner = ${OTHER})
-           + (select count(*) from bank.audit_events where owner = ${OTHER})
-           + (select count(*) from bank.accounts where owner = ${OTHER}) as count`;
+    // `access.purge_owner(p_owner) returns void`.
+    await sql`select access.purge_owner(${OTHER})`.execute(db);
+    const left = await db
+      .selectNoFrom((eb) =>
+        sql<number>`${eb
+          .selectFrom("bank.postings")
+          .select(eb.fn.countAll().as("count"))
+          .where("owner", "=", OTHER)}
+           + ${eb
+             .selectFrom("bank.audit_events")
+             .select(eb.fn.countAll().as("count"))
+             .where("owner", "=", OTHER)}
+           + ${eb
+             .selectFrom("bank.accounts")
+             .select(eb.fn.countAll().as("count"))
+             .where("owner", "=", OTHER)}`.as("count"),
+      )
+      .executeTakeFirst();
     expect(Number(left?.count)).toBe(0);
     await expectBooksSound();
   });

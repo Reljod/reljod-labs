@@ -5,6 +5,7 @@ import { LIMITS } from "../domain/limits";
 import { formatAccountNumber } from "../domain/numbers";
 import { type RuleDef, ruleDef, validateParams } from "../domain/rules";
 import { auditIn } from "./audit";
+import { type Json, jsonb, sql } from "./client";
 import {
   InvalidError,
   LimitError,
@@ -19,8 +20,12 @@ import { concludeReview } from "./write-money";
 
 export const decideAlert: WriteHandler<CommandInput<"decide_alert">> = {
   async describe(ctx, input) {
-    const [alert] = await ctx.tx<{ summary: string }[]>`
-      select summary from bank.alerts where owner = ${ctx.owner} and id = ${input.alertId}`;
+    const alert = await ctx.tx
+      .selectFrom("bank.alerts")
+      .select("summary")
+      .where("owner", "=", ctx.owner)
+      .where("id", "=", input.alertId)
+      .executeTakeFirst();
     if (!alert) throw new NotFoundError("That Alert is not in this bank.");
     return `${input.decision === "release" ? "Release" : "Reject"} the held payment (${alert.summary.slice(0, 120)})`;
   },
@@ -72,16 +77,31 @@ async function saveRuleVersion(
     );
   }
   // One writer at a time per Rule, so two edits never take the same Version.
-  await ctx.tx`select pg_advisory_xact_lock(hashtextextended(${`${ctx.owner}:rule:${def.id}`}, 0))`;
-  const [latest] = await ctx.tx<{ version: number }[]>`
-    select coalesce(max(version), 0)::int as version from bank.rule_versions
-    where owner = ${ctx.owner} and rule_id = ${def.id}`;
+  await sql`select pg_advisory_xact_lock(hashtextextended(${`${ctx.owner}:rule:${def.id}`}, 0))`.execute(
+    ctx.tx,
+  );
+  const latest = await ctx.tx
+    .selectFrom("bank.rule_versions")
+    .select((eb) =>
+      sql<number>`coalesce(max(${eb.ref("version")}), 0)::int`.as("version"),
+    )
+    .where("owner", "=", ctx.owner)
+    .where("ruleId", "=", def.id)
+    .executeTakeFirst();
   const version = (latest?.version ?? 0) + 1;
-  await ctx.tx`
-    insert into bank.rule_versions (owner, rule_id, version, enabled, params, note, staff_id, staff_name)
-    values (${ctx.owner}, ${def.id}, ${version}, ${enabled},
-            ${ctx.tx.json(checked.params as never)}, ${note}, ${ctx.actor.staff.id},
-            ${ctx.actor.staff.name})`;
+  await ctx.tx
+    .insertInto("bank.rule_versions")
+    .values({
+      owner: ctx.owner,
+      ruleId: def.id,
+      version,
+      enabled,
+      params: jsonb(checked.params as Json),
+      note,
+      staffId: ctx.actor.staff.id,
+      staffName: ctx.actor.staff.name,
+    })
+    .execute();
   return {
     version,
     params: checked.params,
@@ -176,8 +196,12 @@ export const advanceClock: WriteHandler<CommandInput<"advance_clock">> = {
     return `Move the bank's clock ${input.days} day(s) forward from ${formatDate(ctx.today)}; end-of-day runs for each day crossed and cannot be undone`;
   },
   async run(ctx, input) {
-    const [bank] = await ctx.tx<{ clockOffsetSeconds: number }[]>`
-      select clock_offset_seconds from bank.banks where owner = ${ctx.owner} for update`;
+    const bank = await ctx.tx
+      .selectFrom("bank.banks")
+      .select("clockOffsetSeconds")
+      .where("owner", "=", ctx.owner)
+      .forUpdate()
+      .executeTakeFirst();
     if (!bank) throw new NotFoundError("This bank has not been opened yet.");
     const offset = bank.clockOffsetSeconds + input.days * 86_400;
     if (offset > LIMITS.clockDaysAhead * 86_400) {
@@ -185,8 +209,11 @@ export const advanceClock: WriteHandler<CommandInput<"advance_clock">> = {
         `The clock may run at most ${LIMITS.clockDaysAhead} days ahead.`,
       );
     }
-    await ctx.tx`
-      update bank.banks set clock_offset_seconds = ${offset} where owner = ${ctx.owner}`;
+    await ctx.tx
+      .updateTable("bank.banks")
+      .set({ clockOffsetSeconds: offset })
+      .where("owner", "=", ctx.owner)
+      .execute();
     const to = addDays(ctx.today, input.days);
     // End-of-day runs for every date that has now ended.
     await enqueue(ctx.tx, ctx.owner, "clock.advanced", {
@@ -247,24 +274,38 @@ export const markNotificationsRead: WriteHandler<
   CommandInput<"mark_notifications_read">
 > = {
   async run(ctx, input) {
-    const rows = await ctx.tx`
-      update bank.notifications set read_at = now()
-      where owner = ${ctx.owner} and read_at is null
-        ${input.notificationId ? ctx.tx`and id = ${input.notificationId}` : ctx.tx``}
-        ${input.customerId ? ctx.tx`and customer_id = ${input.customerId}` : ctx.tx``}`;
+    let update = ctx.tx
+      .updateTable("bank.notifications")
+      .set({ readAt: sql<string>`now()` })
+      .where("owner", "=", ctx.owner)
+      .where("readAt", "is", null);
+    if (input.notificationId)
+      update = update.where("id", "=", input.notificationId);
+    if (input.customerId)
+      update = update.where("customerId", "=", input.customerId);
+    const { numUpdatedRows } = await update.executeTakeFirstOrThrow();
+    const marked = Number(numUpdatedRows);
     return {
-      message: `Marked ${rows.count} notification(s) read.`,
-      result: { marked: rows.count },
+      message: `Marked ${marked} notification(s) read.`,
+      result: { marked },
     };
   },
 };
 
 export const raiseRequest: WriteHandler<CommandInput<"raise_request">> = {
   async run(ctx, input) {
-    const [counts] = await ctx.tx<{ today: number; open: number }[]>`
-      select count(*) filter (where created_at > now() - interval '1 day')::int as today,
-             count(*) filter (where status in ('requested', 'triaged', 'issue', 'pr'))::int as open
-      from bank.growth_requests where owner = ${ctx.owner}`;
+    const counts = await ctx.tx
+      .selectFrom("bank.growth_requests")
+      .select((eb) => [
+        sql<number>`count(*) filter (where ${eb.ref("createdAt")} > now() - interval '1 day')::int`.as(
+          "today",
+        ),
+        sql<number>`count(*) filter (where ${eb.ref("status")} in ('requested', 'triaged', 'issue', 'pr'))::int`.as(
+          "open",
+        ),
+      ])
+      .where("owner", "=", ctx.owner)
+      .executeTakeFirst();
     if ((counts?.today ?? 0) >= LIMITS.growthPerDay) {
       throw new LimitError(
         `That's ${LIMITS.growthPerDay} Growth requests today. Try again tomorrow.`,
@@ -283,12 +324,20 @@ export const raiseRequest: WriteHandler<CommandInput<"raise_request">> = {
       evidence: input.evidence ?? "",
     });
     if (refusal) throw new RuleRefusedError(refusal);
-    const [row] = await ctx.tx<{ id: string }[]>`
-      insert into bank.growth_requests (owner, kind, title, want, evidence, session_id, staff_id, via)
-      values (${ctx.owner}, ${input.kind}, ${input.title}, ${input.want},
-              ${input.evidence ?? ""}, ${ctx.actor.sessionId ?? null},
-              ${ctx.actor.staff.id}, ${ctx.actor.via})
-      returning id`;
+    const row = await ctx.tx
+      .insertInto("bank.growth_requests")
+      .values({
+        owner: ctx.owner,
+        kind: input.kind,
+        title: input.title,
+        want: input.want,
+        evidence: input.evidence ?? "",
+        sessionId: ctx.actor.sessionId ?? null,
+        staffId: ctx.actor.staff.id,
+        via: ctx.actor.via,
+      })
+      .returning("id")
+      .executeTakeFirst();
     if (!row) throw new Error("The request was not saved");
     await enqueue(ctx.tx, ctx.owner, "growth.triage", { requestId: row.id });
     await auditIn(
