@@ -128,7 +128,7 @@ export function ProfileMenu() {
           ) : null}
           {profile ? (
             <>
-              <Link href="/#demos" role="menuitem" className={itemClass}>
+              <Link href="/demos" role="menuitem" className={itemClass}>
                 Demos
               </Link>
               <div className="border-ink border-t-2">
