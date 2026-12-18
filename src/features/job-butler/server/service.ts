@@ -69,9 +69,7 @@ export interface JobButlerService {
 
 const FULL: Record<StoreFull["what"], string> = {
   applications: `That's ${LIMITS.applicationsPerOwner} Applications. Archive some before adding more.`,
-  applicationsKept: `That's ${LIMITS.applicationsKept} Applications kept, archived ones included. They clear 30 days after archiving.`,
   memories: `That's ${LIMITS.memoriesPerOwner} Memories. Forget one before adding another.`,
-  memoriesKept: `That's ${LIMITS.memoriesKept} Memories kept, forgotten ones included. They clear 30 days after forgetting.`,
   writes: `That's ${LIMITS.writesPerDay} changes today. The desk takes more tomorrow.`,
 };
 

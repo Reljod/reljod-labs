@@ -271,8 +271,8 @@ function Row({
               >
                 <h2 id={`archive-${app.id}`}>Archive {app.company}?</h2>
                 <p>
-                  {app.role} leaves the map and the lists. It stays in the
-                  Activity, and is cleared for good 30 days after archiving.
+                  {app.role} leaves the map and the lists, and no longer counts
+                  toward your limit. It stays in the Activity.
                 </p>
                 {archive.error && <p className="err">{archive.error}</p>}
                 <div className="acts">

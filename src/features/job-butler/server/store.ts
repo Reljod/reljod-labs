@@ -316,7 +316,7 @@ export const postgresStore: Store = {
       .transaction()
       .execute(async (tx) => {
         await lockDesk(tx, owner);
-        await roomForMemory(tx, owner, true);
+        await roomForMemory(tx, owner);
         const row = await tx
           .insertInto("job_butler.memories")
           .values({
@@ -378,7 +378,7 @@ function memoryWrite(
     .execute(async (tx) => {
       await lockDesk(tx, owner);
       // Restoring a Memory adds one back, so it takes the same cap as remembering.
-      if (from === "forgotten") await roomForMemory(tx, owner, false);
+      if (from === "forgotten") await roomForMemory(tx, owner);
       const row = await tx
         .updateTable("job_butler.memories")
         .set(set)
@@ -394,33 +394,31 @@ function memoryWrite(
     });
 }
 
+/**
+ * Caps count live rows only: archived Applications and forgotten Memories
+ * wait for nothing, so an Owner can always make room. `writesPerDay` is what
+ * stops a loop from piling them up.
+ */
 async function roomForApplication(db: Database, owner: Owner) {
-  const all = (deleted: boolean) =>
-    count(
-      db
-        .selectFrom("job_butler.applications")
-        .select((e) => e.fn.countAll<string>().as("n"))
-        .where("owner", "=", owner)
-        .$if(!deleted, (q) => q.where("deleted_at", "is", null))
-        .executeTakeFirst(),
-    );
-  const [live, kept] = await Promise.all([all(false), all(true)]);
+  const live = await count(
+    db
+      .selectFrom("job_butler.applications")
+      .select((e) => e.fn.countAll<string>().as("n"))
+      .where("owner", "=", owner)
+      .where("deleted_at", "is", null)
+      .executeTakeFirst(),
+  );
   if (live >= LIMITS.applicationsPerOwner) throw new StoreFull("applications");
-  if (kept >= LIMITS.applicationsKept) throw new StoreFull("applicationsKept");
 }
 
-async function roomForMemory(db: Database, owner: Owner, adding: boolean) {
-  const all = (forgotten: boolean) =>
-    count(
-      db
-        .selectFrom("job_butler.memories")
-        .select((e) => e.fn.countAll<string>().as("n"))
-        .where("owner", "=", owner)
-        .$if(!forgotten, (q) => q.where("forgotten_at", "is", null))
-        .executeTakeFirst(),
-    );
-  const [kept, everything] = await Promise.all([all(false), all(true)]);
+async function roomForMemory(db: Database, owner: Owner) {
+  const kept = await count(
+    db
+      .selectFrom("job_butler.memories")
+      .select((e) => e.fn.countAll<string>().as("n"))
+      .where("owner", "=", owner)
+      .where("forgotten_at", "is", null)
+      .executeTakeFirst(),
+  );
   if (kept >= LIMITS.memoriesPerOwner) throw new StoreFull("memories");
-  if (adding && everything >= LIMITS.memoriesKept)
-    throw new StoreFull("memoriesKept");
 }

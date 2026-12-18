@@ -23,14 +23,7 @@ export type EventNote = {
 
 /** What a write would pass: thrown by the Store, worded by the service. */
 export class StoreFull extends Error {
-  constructor(
-    readonly what:
-      | "applications"
-      | "applicationsKept"
-      | "memories"
-      | "memoriesKept"
-      | "writes",
-  ) {
+  constructor(readonly what: "applications" | "memories" | "writes") {
     super(`job_butler: ${what} is full`);
   }
 }

@@ -6,12 +6,8 @@
 export const LIMITS = {
   /** Live (not archived) Applications one Owner may track. */
   applicationsPerOwner: 600,
-  /** Applications kept in all, archived ones included, until the purge clears them. */
-  applicationsKept: 1500,
   /** Memories one Owner may keep. More than this drowns the fit, not sharpens it. */
   memoriesPerOwner: 60,
-  /** Memories kept in all, forgotten ones included. */
-  memoriesKept: 200,
   /** Writes (each one an Event) one Owner may make in a day: enough for any real search, not for a loop. */
   writesPerDay: 1000,
   /** Events the page shows. */

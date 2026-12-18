@@ -189,6 +189,34 @@ describe.skipIf(!url)("Job Butler on Postgres", () => {
     ).rejects.toThrow(`${LIMITS.memoriesPerOwner} Memories`);
   });
 
+  it("lets a full Desk make room: archived and forgotten rows do not count", async () => {
+    const { LIMITS } = await import("../domain/limits");
+    const db = mod.db.database();
+    const ROOMY = "guest:66666666-6666-4666-8666-666666666666";
+    await db.insertInto("job_butler.desks").values({ owner: ROOMY }).execute();
+    await db
+      .insertInto("job_butler.applications")
+      .values(
+        Array.from({ length: LIMITS.applicationsPerOwner }, (_, i) => ({
+          owner: ROOMY,
+          company: `Co ${i}`,
+          role: "Engineer",
+          country: "AU",
+        })),
+      )
+      .execute();
+    const extra = { company: "One more", role: "Engineer", country: "NZ" };
+    await expect(butler.upsert(ROOMY, "you", extra)).rejects.toThrow(
+      `${LIMITS.applicationsPerOwner} Applications`,
+    );
+    // Archive past every old total and the Desk still takes a new one.
+    const [first] = await butler.applications(ROOMY);
+    await butler.archive(ROOMY, "you", first.id);
+    const { created } = await butler.upsert(ROOMY, "you", extra);
+    expect(created).toBe(true);
+    await mod.db.sql`select access.purge_owner(${ROOMY})`.execute(db);
+  });
+
   it("purges a whole Desk through access.purge_owner", async () => {
     const db = mod.db.database();
     await mod.db.sql`select access.purge_owner(${OWNER})`.execute(db);
