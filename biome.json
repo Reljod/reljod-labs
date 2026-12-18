@@ -21,6 +21,7 @@
       "!src/features/operator/server/sandbox/screen-bundle.generated.ts",
       "!fixtures/loupe",
       "!public/loupe/samples",
+      "!public/job-butler/world.json",
       "!src/features/loupe/**/*.generated.json",
       "!fixtures/canvas/catalog.json",
       "!src/db/types.generated.ts"
