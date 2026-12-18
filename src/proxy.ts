@@ -113,6 +113,10 @@ export const config = {
     "/api/helio/:path*",
     "/api/floorwalk/:path*",
     "/api/ledger/:path*",
+    // Job Butler, a product: gated like a demo here; its routes and page also
+    // answer 404 to a Guest while its flag hides it.
+    "/butler/:path*",
+    "/api/job-butler/:path*",
     // The door's own routes pass for everyone (`decide`); the rest are a Host's.
     "/api/access/:path*",
     "/access/:path*",

@@ -1,0 +1,1613 @@
+/*
+ * Job Butler's look: the Lanterns design (https://claude.ai/artifact/5VwGeT8BZZfQB7WrmSjT7P),
+ * scoped under .jb so none of it reaches the rest of the site. Light first;
+ * data-theme="dark" on .jb is the secondary theme.
+ */
+.jb {
+  --bg: light-dark(#f7f4ee, #16151b);
+  --sea: light-dark(#e6ecef, #1c1b23);
+  --land: light-dark(#d9d2c6, #2d2b36);
+  --edge: light-dark(#f7f4ee, #16151b);
+  --card: light-dark(#fffdf9, #211f28);
+  --soft: light-dark(#f2ede4, #2a2731);
+  --ink: light-dark(#1b1a22, #f4efe6);
+  --mute: light-dark(#5c5751, #b3aca2);
+  --line: light-dark(#e4ddd1, #38353f);
+  --hot: #ff6a3d;
+  --warm: #ffb547;
+  --hot-ink: light-dark(#b3380f, #ff9b75);
+  --focus: light-dark(#2f5f8a, #8cbbe6);
+  --ok: light-dark(#2c7548, #7fd3a0);
+  --s-watching: light-dark(#6a6f86, #a9aec6);
+  --s-applied: light-dark(#3a67a0, #8fb6e8);
+  --s-screening: light-dark(#23807b, #7ccfc9);
+  --s-interview: light-dark(#c4610f, #ffae6b);
+  --s-offer: light-dark(#2c7548, #7fd3a0);
+  --s-rejected: light-dark(#a24a3d, #f0a093);
+  --s-closed: light-dark(#8b857d, #8f8a83);
+  --shade: light-dark(
+    0 1px 2px rgb(40 30 20 / 0.06),
+    0 1px 2px rgb(0 0 0 / 0.4)
+  );
+  --lift: light-dark(
+    0 20px 44px -20px rgb(60 40 20 / 0.32),
+    0 20px 44px -20px rgb(0 0 0 / 0.75)
+  );
+  --r: 16px;
+}
+.jb {
+  background: var(--bg);
+  color: var(--ink);
+  font:
+    16px / 1.5 var(--font-hanken),
+    system-ui,
+    sans-serif;
+  overflow-x: clip;
+  min-height: 100dvh;
+  color-scheme: light;
+}
+.jb[data-theme="dark"] {
+  color-scheme: dark;
+}
+.jb *,
+.jb *::before,
+.jb *::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.jb button,
+.jb input,
+.jb select {
+  font: inherit;
+  color: inherit;
+}
+.jb button {
+  cursor: pointer;
+}
+.jb :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+.jb h1,
+.jb h2,
+.jb h3,
+.jb p {
+  margin: 0;
+}
+.jb h2 {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+}
+.jb .wrap {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 0 max(16px, 2.5vw);
+}
+.jb .sub {
+  color: var(--mute);
+  font-size: 14px;
+}
+.jb .sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}
+.jb .top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-block: 14px;
+}
+.jb .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 20px;
+}
+.jb .pill {
+  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: var(--soft);
+  color: var(--mute);
+  border: 1px solid var(--line);
+}
+.jb .pill b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.jb .top .grow {
+  flex: 1;
+}
+.jb .conn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--mute);
+}
+.jb .conn i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+.jb .summary {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  padding: 6px 0 14px;
+}
+.jb .figs {
+  display: flex;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+}
+.jb .fig {
+  border: 0;
+  background: none;
+  border-radius: 12px;
+  padding: 6px 12px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  transition: background 0.2s;
+}
+.jb .fig b {
+  font-weight: 300;
+  font-size: clamp(36px, 4.2vw, 52px);
+  line-height: 1;
+  letter-spacing: -0.03em;
+}
+.jb .fig span {
+  font-size: 14px;
+  color: var(--mute);
+}
+.jb .fig.hot b {
+  color: var(--hot-ink);
+}
+.jb button.fig:hover {
+  background: var(--soft);
+}
+.jb button.fig[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+}
+.jb button.fig[aria-pressed="true"] span,
+.jb button.fig[aria-pressed="true"] b {
+  color: var(--bg);
+}
+.jb div.fig {
+  cursor: default;
+}
+.jb .filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 1 1 440px;
+  margin-left: auto;
+}
+.jb .chip {
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 99px;
+  padding: 0 12px;
+  min-height: 38px;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition:
+    background 0.2s,
+    border-color 0.2s,
+    color 0.2s;
+}
+.jb .chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sc);
+}
+.jb .chip small {
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .chip[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
+}
+.jb .chip[aria-pressed="true"] small {
+  color: var(--bg);
+  opacity: 0.75;
+}
+.jb .clear {
+  border: 0;
+  background: none;
+  color: var(--hot-ink);
+  font-size: 14px;
+  font-weight: 600;
+  min-height: 38px;
+  padding: 0 6px;
+}
+.jb .mapbox {
+  position: relative;
+  height: clamp(460px, 72vh, 860px);
+  border-radius: 20px;
+  background: var(--sea);
+  overflow: hidden;
+  box-shadow: var(--shade);
+  touch-action: none;
+  user-select: none;
+}
+.jb .mapbox svg.map {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+.jb .mapbox.panning svg.map {
+  cursor: grabbing;
+}
+.jb .mapbox.selmode svg.map {
+  cursor: crosshair;
+}
+.jb .grat {
+  stroke: var(--ink);
+  stroke-opacity: 0.05;
+  fill: none;
+}
+.jb .cg path {
+  fill: var(--land);
+  stroke: var(--edge);
+  stroke-width: 0.7;
+  vector-effect: non-scaling-stroke;
+  transition:
+    fill 0.6s,
+    opacity 0.35s;
+}
+.jb .cg.has path {
+  fill: color-mix(
+    in srgb,
+    var(--warm) calc(var(--t, 0) * 55% + 16%),
+    var(--land)
+  );
+}
+.jb .cg:hover path {
+  fill: color-mix(in srgb, var(--hot) 40%, var(--land));
+}
+.jb .dim .cg:not(.sel) path {
+  opacity: 0.45;
+}
+.jb .cg.sel.has path {
+  stroke: var(--ink);
+  stroke-width: 1.6;
+}
+.jb .dim .cg.sel:not(.has) path {
+  opacity: 0.8;
+}
+.jb .ln {
+  pointer-events: none;
+}
+.jb .ln .h,
+.jb .ln .k {
+  transition:
+    transform 0.7s cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 0.7s;
+}
+.jb .kin {
+  animation: jb-kindle 0.9s cubic-bezier(0.2, 0.9, 0.3, 1.2) both;
+}
+@keyframes jb-kindle {
+  from {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+}
+.jb .ln .p {
+  opacity: 0;
+}
+.jb .ln.fresh .p {
+  animation: jb-breathe 3.2s ease-in-out infinite;
+}
+@keyframes jb-breathe {
+  0% {
+    opacity: 0.55;
+    transform: scale(var(--R));
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: scale(calc(var(--R) * 1.9));
+  }
+}
+.jb .badges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.jb .bdg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: auto;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow:
+    0 2px 8px -2px rgb(80 40 10 / 0.35),
+    0 0 0 1px var(--line);
+  font-weight: 700;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition:
+    background 0.2s,
+    color 0.2s,
+    transform 0.25s;
+}
+.jb .bdg:hover,
+.jb .bdg.on {
+  background: var(--ink);
+  color: var(--bg);
+}
+.jb .bdg svg {
+  opacity: 0.6;
+}
+.jb .bdg .dot {
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  width: 11px;
+  height: 11px;
+  background: var(--hot);
+  border: 2px solid var(--card);
+  border-radius: 50%;
+}
+.jb .bdg .dot::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border: 2px solid var(--hot);
+  border-radius: 50%;
+  animation: jb-ping 1.8s ease-out infinite;
+}
+@keyframes jb-ping {
+  from {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+.jb .ctrls {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--card);
+  border-radius: 14px;
+  padding: 4px;
+  box-shadow: var(--shade);
+  border: 1px solid var(--line);
+}
+.jb .ctrls button {
+  border: 0;
+  background: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  transition:
+    background 0.2s,
+    color 0.2s;
+}
+.jb .ctrls button:hover {
+  background: var(--soft);
+}
+.jb .ctrls button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+}
+.jb .ctrls hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0 6px;
+}
+.jb .lightby {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 4px 12px 4px 4px;
+  box-shadow: var(--shade);
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .seg {
+  display: flex;
+  gap: 2px;
+}
+.jb .seg button {
+  border: 0;
+  background: none;
+  border-radius: 10px;
+  min-height: 36px;
+  padding: 0 11px;
+  font-size: 14px;
+  color: var(--ink);
+  transition:
+    background 0.2s,
+    color 0.2s;
+}
+.jb .seg button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--bg);
+}
+.jb .scale {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.jb .scale i {
+  display: block;
+  width: 72px;
+  height: 8px;
+  border-radius: 9px;
+  background: linear-gradient(90deg, var(--land), var(--warm), var(--hot));
+}
+.jb .hint {
+  position: absolute;
+  right: 14px;
+  top: 14px;
+  z-index: 2;
+  font-size: 13px;
+  color: var(--mute);
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  padding: 6px 10px;
+  border-radius: 10px;
+  transition: opacity 0.3s;
+}
+.jb .hint.off {
+  opacity: 0;
+}
+.jb kbd {
+  font: inherit;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0 5px;
+  background: var(--card);
+}
+.jb .selrect {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border: 2px dashed var(--hot);
+  background: color-mix(in srgb, var(--hot) 10%, transparent);
+  border-radius: 8px;
+  pointer-events: none;
+  display: none;
+  z-index: 2;
+}
+.jb .tip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 6;
+  pointer-events: none;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  box-shadow: var(--lift);
+  font-size: 14px;
+  min-width: 180px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.jb .tip b {
+  display: block;
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+.jb .tip div {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  color: var(--mute);
+}
+.jb .tip div span:last-child {
+  color: var(--ink);
+  font-weight: 600;
+}
+.jb .tip .new {
+  color: var(--hot-ink);
+}
+.jb .panel {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 5;
+  width: min(380px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  display: flex;
+  flex-direction: column;
+  background: var(--card);
+  border-radius: 18px;
+  box-shadow: var(--lift);
+  border: 1px solid var(--line);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    transform 0.5s cubic-bezier(0.2, 0.9, 0.25, 1),
+    opacity 0.25s,
+    visibility 0s 0.25s;
+}
+.jb .panel.open {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    transform 0.5s cubic-bezier(0.2, 0.9, 0.25, 1),
+    opacity 0.25s;
+}
+.jb .ph {
+  padding: 14px 12px 12px 16px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.jb .ph h3 {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.jb .ph p {
+  margin-top: 2px;
+  font-size: 14px;
+  color: var(--mute);
+}
+.jb .ph > div {
+  flex: 1;
+}
+.jb .x {
+  border: 0;
+  background: var(--soft);
+  border-radius: 10px;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.jb .pstats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0 12px;
+  border-radius: 12px;
+  background: var(--soft);
+}
+.jb .pstats div {
+  padding: 8px 10px;
+}
+.jb .pstats b {
+  display: block;
+  font-weight: 300;
+  font-size: 26px;
+  line-height: 1.1;
+}
+.jb .pstats span {
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .pstats .hot b {
+  color: var(--hot-ink);
+}
+.jb .pbody {
+  overflow: auto;
+  padding: 4px 6px 10px;
+  overscroll-behavior: contain;
+}
+.jb .grp {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mute);
+  padding: 14px 10px 4px;
+  display: flex;
+  justify-content: space-between;
+}
+.jb .grp.up {
+  color: var(--hot-ink);
+}
+.jb .row {
+  border-radius: 12px;
+  transition: background 0.2s;
+}
+.jb .row:hover,
+.jb .row.ex {
+  background: var(--soft);
+}
+.jb .rh {
+  display: flex;
+  align-items: stretch;
+}
+.jb .rb {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 9px 4px 9px 10px;
+  min-height: 52px;
+}
+.jb .rb .co {
+  font-weight: 600;
+  font-size: 15px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.jb .rb .co i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hot);
+  flex: none;
+}
+.jb .rb .ro {
+  color: var(--mute);
+  font-size: 14px;
+}
+.jb .rb .st {
+  grid-row: 1;
+  grid-column: 2;
+  justify-self: end;
+  align-self: center;
+}
+.jb .rb .ci {
+  grid-column: 2;
+  justify-self: end;
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .st {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--sc);
+}
+.jb .st::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sc);
+}
+.jb .wt {
+  width: 44px;
+  flex: none;
+  background: none;
+  border: 0;
+  display: grid;
+  place-items: center;
+  color: var(--mute);
+  border-radius: 10px;
+}
+.jb .wt svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  transition: transform 0.2s;
+}
+.jb .wt[aria-pressed="true"] {
+  color: var(--hot-ink);
+}
+.jb .wt[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+.jb .wt:active svg {
+  transform: scale(0.8);
+}
+.jb .xp {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.35s;
+}
+.jb .xp > div {
+  overflow: hidden;
+}
+.jb .row.ex .xp {
+  grid-template-rows: 1fr;
+}
+.jb .xin {
+  padding: 2px 12px 14px;
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+}
+.jb .tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.jb .tag {
+  font-size: 13px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+.jb .tag.ok {
+  color: var(--ok);
+}
+.jb .tag.cl {
+  color: var(--mute);
+  border-style: dashed;
+}
+.jb .next {
+  display: flex;
+  gap: 8px;
+}
+.jb .next b {
+  font-weight: 600;
+  flex: none;
+}
+.jb .tl {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.jb .tl div {
+  border-top: 4px solid var(--line);
+  border-radius: 2px;
+  padding-top: 5px;
+  font-size: 12.5px;
+  color: var(--mute);
+}
+.jb .tl div.on {
+  border-color: color-mix(in srgb, var(--hot) 45%, var(--line));
+  color: var(--ink);
+}
+.jb .tl div.cur {
+  border-color: var(--hot);
+  color: var(--ink);
+  font-weight: 600;
+}
+.jb .tl div.end {
+  border-color: var(--s-rejected);
+  color: var(--s-rejected);
+}
+.jb .meta {
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .btn {
+  border: 1px solid var(--line);
+  background: var(--card);
+  border-radius: 10px;
+  min-height: 40px;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 600;
+  transition:
+    transform 0.15s,
+    background 0.2s;
+}
+.jb .btn:hover {
+  background: var(--soft);
+}
+.jb .btn:active {
+  transform: scale(0.97);
+}
+.jb .btn.pri {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
+}
+.jb .btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.jb .empty {
+  padding: 20px 14px;
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  color: var(--mute);
+}
+.jb .note {
+  font-size: 13px;
+  color: var(--mute);
+  margin-top: 8px;
+}
+.jb section.block {
+  margin-top: 36px;
+}
+.jb .bh {
+  display: flex;
+  align-items: baseline;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.jb .bh .sub {
+  flex: 1 1 260px;
+}
+.jb .card {
+  background: var(--card);
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  box-shadow: var(--shade);
+}
+.jb .meter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--mute);
+}
+.jb .meter i {
+  width: 22px;
+  height: 8px;
+  border-radius: 9px;
+  background: var(--line);
+  transition: background 0.4s;
+}
+.jb .meter i.on {
+  background: var(--hot);
+}
+.jb .meter.over {
+  color: var(--hot-ink);
+}
+.jb .today {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(200px, 0.8fr);
+  gap: 12px;
+}
+.jb .tc {
+  display: flex;
+  transition:
+    opacity 0.4s,
+    transform 0.45s cubic-bezier(0.3, 0.7, 0.2, 1);
+}
+.jb .tc .card {
+  flex: 1;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: background 0.3s;
+}
+.jb .tc.done .card {
+  background: color-mix(in srgb, var(--ok) 14%, var(--card));
+}
+.jb .tc.later {
+  opacity: 0;
+  transform: translateX(40px);
+}
+.jb .tc.done {
+  opacity: 0;
+  transform: scale(0.97);
+}
+.jb .tc .who {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .tc .why {
+  border: 0;
+  background: none;
+  padding: 0;
+  text-align: left;
+  font-weight: 600;
+  font-size: 18px;
+  line-height: 1.3;
+  flex: 1;
+}
+.jb .tc .why:hover {
+  color: var(--hot-ink);
+}
+.jb .tc .acts {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.jb .heldcard {
+  grid-column: -2 / -1;
+  grid-row: 1;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--soft);
+  border-style: dashed;
+}
+.jb .heldcard b {
+  font-weight: 300;
+  font-size: 44px;
+  line-height: 1;
+  color: var(--hot-ink);
+}
+.jb .calm {
+  grid-column: 1 / 4;
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--mute);
+  animation: jb-rise 0.6s both;
+}
+.jb .calm b {
+  display: block;
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 600;
+}
+@keyframes jb-rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.jb .heldlist {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.4s;
+  margin-top: 12px;
+}
+.jb .heldlist.open {
+  grid-template-rows: 1fr;
+}
+.jb .heldlist > div {
+  overflow: hidden;
+}
+.jb .hl {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+.jb .hb {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 10px 10px 14px;
+}
+.jb .hb div {
+  flex: 1;
+}
+.jb .hb b {
+  font-weight: 600;
+  display: block;
+  font-size: 15px;
+}
+.jb .hb span {
+  color: var(--mute);
+  font-size: 14px;
+}
+.jb .warn {
+  color: var(--hot-ink);
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 8px;
+  min-height: 21px;
+}
+.jb .taste {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.jb .taste > .card {
+  padding: 18px;
+}
+.jb .kind {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mute);
+  margin: 16px 0 8px;
+}
+.jb .kind:first-child {
+  margin-top: 0;
+}
+.jb .mem {
+  display: grid;
+  gap: 8px;
+}
+.jb .m {
+  border-radius: 12px;
+  padding: 8px 6px 8px 14px;
+  background: var(--soft);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 220px) auto;
+  grid-template-areas: "t w a" "s w a";
+  gap: 0 14px;
+  align-items: center;
+  transition:
+    opacity 0.3s,
+    transform 0.3s;
+  animation: jb-rise 0.4s both;
+}
+.jb .m.out {
+  opacity: 0;
+  transform: scale(0.97);
+}
+.jb .m p {
+  grid-area: t;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.jb .m small {
+  grid-area: s;
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .m .ra {
+  grid-area: a;
+  display: flex;
+}
+.jb .ico {
+  border: 0;
+  background: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: var(--mute);
+}
+.jb .ico:hover {
+  background: var(--card);
+}
+.jb .ico[aria-pressed="true"] {
+  color: var(--hot-ink);
+}
+.jb .ico[aria-pressed="true"] svg {
+  fill: currentColor;
+}
+.jb .w {
+  grid-area: w;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.jb .w output {
+  font-size: 13px;
+  width: 28px;
+  text-align: right;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+.jb input[type="range"] {
+  flex: 1;
+  appearance: none;
+  background: none;
+  height: 28px;
+  margin: 0;
+  --v: 50%;
+  --tc: var(--hot);
+}
+.jb .m.avoid input[type="range"] {
+  --tc: var(--s-applied);
+}
+.jb input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9px;
+  background: linear-gradient(90deg, var(--tc) var(--v), var(--line) var(--v));
+}
+.jb input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 9px;
+  background: linear-gradient(90deg, var(--tc) var(--v), var(--line) var(--v));
+}
+.jb input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--card);
+  border: 2px solid var(--ink);
+  margin-top: -7px;
+}
+.jb input[type="range"]::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--card);
+  border: 2px solid var(--ink);
+}
+.jb .add {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.jb .add input {
+  flex: 1 1 200px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  padding: 0 12px;
+  font-size: 16px;
+}
+.jb .add select {
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  padding: 0 10px;
+  font-size: 16px;
+}
+.jb .rank {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.jb .rank li {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+}
+.jb .rank li:last-child {
+  border-bottom: 0;
+}
+.jb .rank .n {
+  font-weight: 300;
+  font-size: 22px;
+  color: var(--mute);
+}
+.jb .rank b {
+  font-weight: 600;
+  display: block;
+  font-size: 15px;
+  line-height: 1.25;
+}
+.jb .rank span {
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .fit {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.jb .fit b {
+  font-weight: 300;
+  font-size: 26px;
+  line-height: 1;
+}
+.jb .fit .up {
+  color: var(--ok);
+}
+.jb .fit .dn {
+  color: var(--s-rejected);
+}
+.jb .act {
+  list-style: none;
+  margin: 0;
+  padding: 4px 18px;
+}
+.jb .act li {
+  display: grid;
+  grid-template-columns: 52px 76px minmax(0, 1fr);
+  gap: 4px 14px;
+  align-items: baseline;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+.jb .act li:last-child {
+  border-bottom: 0;
+}
+.jb .act li.new {
+  animation: jb-rise 0.45s both;
+}
+.jb .act time {
+  font-size: 13px;
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+.jb .by {
+  font-size: 13px;
+  font-weight: 600;
+}
+.jb .by.claude {
+  color: var(--hot-ink);
+}
+.jb .by.curator {
+  color: var(--s-applied);
+}
+.jb .by.you {
+  color: var(--ink);
+}
+.jb .act p {
+  font-size: 15px;
+}
+.jb .act code {
+  font:
+    500 13px / 1 ui-monospace,
+    Menlo,
+    monospace;
+  color: var(--mute);
+  margin-left: 6px;
+}
+.jb .tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.jb .toast {
+  position: fixed;
+  left: 50%;
+  bottom: 20px;
+  z-index: 20;
+  transform: translate(-50%, 160%);
+  visibility: hidden;
+  background: var(--ink);
+  color: var(--bg);
+  border-radius: 12px;
+  padding: 8px 8px 8px 16px;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+  font-size: 15px;
+  max-width: calc(100% - 32px);
+}
+.jb .toast.on {
+  transform: translate(-50%, 0);
+  visibility: visible;
+}
+.jb .toast button {
+  background: var(--bg);
+  color: var(--ink);
+  border: 0;
+  border-radius: 9px;
+  min-height: 36px;
+  padding: 0 12px;
+  font-weight: 600;
+}
+.jb .foot {
+  color: var(--mute);
+  font-size: 13px;
+  padding: 40px 0 28px;
+}
+@media (max-width: 1100px) {
+  .jb .today {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .jb .heldcard {
+    grid-column: auto;
+    grid-row: auto;
+  }
+  .jb .calm {
+    grid-column: 1 / -1;
+  }
+  .jb .taste {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 700px) {
+  .jb .m {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "t a" "w w" "s s";
+  }
+  .jb .figs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+  }
+  .jb .fig {
+    padding: 4px 6px;
+  }
+  .jb .fig b {
+    font-size: 30px;
+  }
+  .jb .fig span {
+    font-size: 13px;
+    line-height: 1.25;
+  }
+  .jb .filters {
+    margin-left: 0;
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+    width: 100%;
+  }
+  .jb .chip {
+    flex: none;
+  }
+  .jb .today {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .jb .act li {
+    grid-template-columns: 52px minmax(0, 1fr);
+  }
+  .jb .act li .by {
+    grid-column: 2;
+  }
+  .jb .act li p {
+    grid-column: 1 / -1;
+  }
+  .jb .hint {
+    display: none;
+  }
+  .jb .mapbox {
+    height: max(300px, 74vw);
+  }
+  .jb .scale {
+    display: none;
+  }
+}
+@media (max-width: 640px) {
+  .jb .panel.sheet {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: auto;
+    max-height: 74vh;
+    border-radius: 20px 20px 0 0;
+    transform: translateY(105%);
+  }
+  .jb .panel.sheet.open {
+    transform: translateY(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .jb *,
+  .jb *::before,
+  .jb *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must beat every animation */
+    animation: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced motion must beat every transition */
+    transition: none !important;
+  }
+}
+
+.jb .fig b {
+  font-variant-numeric: tabular-nums;
+}
+.jb .dark-land {
+  fill: var(--land);
+}
+.jb .void {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  pointer-events: none;
+}
+.jb .void .card {
+  pointer-events: auto;
+  max-width: 520px;
+  padding: 24px;
+  display: grid;
+  gap: 14px;
+  animation: jb-rise 0.6s both;
+  box-shadow: var(--lift);
+}
+.jb .void h2 {
+  font-size: 26px;
+}
+.jb .void ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 10px;
+  counter-reset: s;
+}
+.jb .void li {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  font-size: 15px;
+  counter-increment: s;
+}
+.jb .void li::before {
+  content: counter(s);
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--soft);
+  display: grid;
+  place-items: center;
+  font-weight: 600;
+  font-size: 13px;
+}
+.jb .void li b {
+  font-weight: 600;
+}
+.jb .void code,
+.jb .mono {
+  font:
+    500 13px / 1.4 ui-monospace,
+    Menlo,
+    monospace;
+  background: var(--soft);
+  border-radius: 6px;
+  padding: 1px 6px;
+}
+.jb .form {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.jb .form label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .form input,
+.jb .form select {
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  padding: 0 12px;
+  font-size: 16px;
+  color: var(--ink);
+}
+.jb .form .wide {
+  grid-column: 1 / -1;
+}
+.jb .form .row-end {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.jb .err {
+  color: var(--hot-ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+.jb .loading {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--mute);
+  font-size: 14px;
+}
+.jb dialog.add-dialog {
+  margin: auto;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--card);
+  color: var(--ink);
+  padding: 20px;
+  width: min(560px, calc(100% - 24px));
+  box-shadow: var(--lift);
+}
+.jb dialog.add-dialog::backdrop {
+  background: rgb(27 26 34 / 0.28);
+}
+.jb .row .acts,
+.jb dialog.add-dialog .acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.jb dialog.add-dialog .acts {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.jb .row .acts label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--mute);
+}
+.jb .row .acts select {
+  font: inherit;
+  color: var(--ink);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  min-height: 36px;
+  padding: 0 8px;
+}
+.jb dialog.add-dialog h2 {
+  margin-bottom: 12px;
+}
+.jb .top .btn {
+  min-height: 38px;
+}
+.jb .conn i.off {
+  background: var(--s-closed);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--s-closed) 22%, transparent);
+}
+.jb .skel {
+  background: var(--soft);
+  border-radius: 12px;
+  animation: jb-pulse 1.4s ease-in-out infinite;
+}
+@keyframes jb-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+@media (max-width: 700px) {
+  .jb .form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A blank desk: the card always fits, whatever the map's height. */
+.jb .mapbox:has(> .void) {
+  min-height: 600px;
+}
+
+/* A blank desk on a phone: the card sets the map's height, and the map's controls wait. */
+@media (max-width: 700px) {
+  .jb .mapbox:has(> .void) {
+    height: auto;
+    min-height: max(300px, 74vw);
+  }
+  .jb .mapbox:has(> .void) .void {
+    position: relative;
+    padding: 12px;
+  }
+  .jb .mapbox:has(> .void) :is(.ctrls, .lightby, .hint) {
+    display: none;
+  }
+}

@@ -1392,6 +1392,72 @@ export interface HelioRateHits {
   visitor_hash: string;
 }
 
+export interface JobButlerApplications {
+  applied_on: string | null;
+  changed_at: Generated<string>;
+  checked_at: string | null;
+  city: string | null;
+  company: string;
+  country: string;
+  created_at: Generated<string>;
+  deleted_at: string | null;
+  fit: number | null;
+  id: Generated<string>;
+  next_on: string | null;
+  next_step: string | null;
+  note: string | null;
+  open: Generated<boolean>;
+  owner: string;
+  pay: string | null;
+  role: string;
+  seen_at: string | null;
+  source_url: string | null;
+  status: Generated<string>;
+  watch: Generated<boolean>;
+  work_mode: string | null;
+}
+
+export interface JobButlerDesks {
+  created_at: Generated<string>;
+  curated_at: string | null;
+  curator_on: Generated<boolean>;
+  digest_cap: Generated<number>;
+  owner: string;
+}
+
+export interface JobButlerDigests {
+  created_at: Generated<string>;
+  day: string;
+  held_back: Generated<number>;
+  model: string | null;
+  owner: string;
+  picks: Generated<Json>;
+}
+
+export interface JobButlerEvents {
+  action: string;
+  actor: string;
+  application_id: string | null;
+  created_at: Generated<string>;
+  detail: Generated<Json>;
+  id: Generated<number>;
+  owner: string;
+  summary: string;
+}
+
+export interface JobButlerMemories {
+  body: string;
+  created_at: Generated<string>;
+  forgotten_at: string | null;
+  id: Generated<string>;
+  kind: string;
+  owner: string;
+  pinned: Generated<boolean>;
+  source: string;
+  uses: Generated<number>;
+  weight: Generated<number>;
+}
+
 export interface LedgerAskSessions {
   created_at: Generated<string>;
   expires_at: Generated<string>;
@@ -1723,6 +1789,13 @@ export interface ProcessTransferSettings {
   version: Generated<number>;
 }
 
+export interface SiteFlags {
+  enabled: Generated<boolean>;
+  key: string;
+  note: string | null;
+  updated_at: Generated<string>;
+}
+
 export interface SwitchboardCalls {
   audio_path: string | null;
   consent_audio: Generated<boolean>;
@@ -1921,6 +1994,11 @@ export interface DB {
   "harness.staff": HarnessStaff;
   "harness.workspaces": HarnessWorkspaces;
   "helio.rate_hits": HelioRateHits;
+  "job_butler.applications": JobButlerApplications;
+  "job_butler.desks": JobButlerDesks;
+  "job_butler.digests": JobButlerDigests;
+  "job_butler.events": JobButlerEvents;
+  "job_butler.memories": JobButlerMemories;
   "ledger.ask_sessions": LedgerAskSessions;
   "ledger.builds": LedgerBuilds;
   "ledger.rate_hits": LedgerRateHits;
@@ -1948,6 +2026,7 @@ export interface DB {
   "process_transfer.model_calls": ProcessTransferModelCalls;
   "process_transfer.runs": ProcessTransferRuns;
   "process_transfer.settings": ProcessTransferSettings;
+  "site.flags": SiteFlags;
   "switchboard.calls": SwitchboardCalls;
   "switchboard.events": SwitchboardEvents;
   "switchboard.rate_hits": SwitchboardRateHits;
