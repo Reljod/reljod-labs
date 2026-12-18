@@ -14,4 +14,5 @@ Each context keeps its own language.
 - **Bank** (shown as Tidewater Bank): a retail bank on a double-entry ledger, run from the app or through the Teller, that grows itself through GitHub. `src/features/bank/GLOSSARY.md`
 - **Loupe**: a forensic examiner for documents: one Examiner looks, tests what it suspects with code, and Rules decide whether a document was tampered with. `src/features/loupe/GLOSSARY.md`
 - **Switchboard**: a railway's phone line answered by one voice Agent the Caller can interrupt, with Rules checked at every tool call. `src/features/switchboard/GLOSSARY.md`
+- **Job Butler** (a product): one person's job search on a world map, kept current by their Claude over MCP, with a Curator that keeps Today short. `src/features/job-butler/GLOSSARY.md`
 - **Canvas**: one Analyst answers a Question about data with Views (charts with Controls, drawn by an MCP App) whose numbers code verifies. `src/features/canvas/GLOSSARY.md`

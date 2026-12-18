@@ -68,6 +68,14 @@ Before you edit a demo (its `src/features/<name>/`, `src/app/demos/<path>/`, `sr
 
 A new demo gets its own `docs/demos/<name>.md` (start each with the paths it covers) and a row here, and keeps this file to what applies everywhere. Landing page, catalog and About: `docs/engineering/landing.md`.
 
+## Products
+
+Products are real tools, not demos: gated like a demo, hidden behind a `site.flags` row until it is on, and shown in the landing page's Products band. Read the product's notes before you edit it.
+
+| Product | Route | Notes |
+| --- | --- | --- |
+| Job Butler | `/butler` | `docs/products/job-butler.md` |
+
 ## Site-wide
 
 - **Hosting.** Vercel Functions run in `syd1` (`regions` in `vercel.json`), beside the Supabase project (ap-southeast-2). A demo request makes several database round trips, so move the two together or not at all.
